@@ -4,6 +4,7 @@
 //          Features: Admit patient, edit patient, delete patient, monitor link.
 // ═══════════════════════════════════════════════════════════════════════════
 
+import { Input } from "@/components/ui/input";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
@@ -17,11 +18,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
+
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
 export default function PatientList() {
   const { isAdmin, canCreate } = usePermissions();
   const [patients, setPatients] = useState([]);
+  const [search, setSearch] = useState("");
+  const [filtered, setFiltered] = useState([]);
   const [loading, setLoading] = useState(true);
 
   // Modal state
@@ -41,6 +45,23 @@ export default function PatientList() {
     };
     load();
   }, []);
+
+  // ─── Search filter ────────────────────────────────────────────────────────
+  useEffect(() => {
+    const q = search.toLowerCase();
+
+    setFiltered(
+      q
+        ? patients.filter(
+          p =>
+            p.name?.toLowerCase().includes(q) ||
+            p.email?.toLowerCase().includes(q) ||
+            p.patient_id?.toLowerCase().includes(q) ||
+            p.username?.toLowerCase().includes(q)
+        )
+        : patients
+    );
+  }, [search, patients]);
 
   const handlePatientCreated = (p) => setPatients(prev => [p, ...prev]);
 
@@ -96,8 +117,19 @@ export default function PatientList() {
       </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{patients.length} patients</CardTitle>
+        <CardHeader className="pb-3">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <CardTitle className="text-base">
+              {filtered.length} of {patients.length} patients
+            </CardTitle>
+
+            <Input
+              placeholder="Search by name, email, patient ID..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full sm:w-64"
+            />
+          </div>
         </CardHeader>
         <CardContent className="p-0">
           {loading ? (
@@ -106,7 +138,7 @@ export default function PatientList() {
             <p className="p-6 text-slate-400 text-sm">No patients assigned yet.</p>
           ) : (
             <div className="divide-y divide-slate-100">
-              {patients.map(p => {
+              {filtered.map(p => {
                 const patientId = p.user_id ?? p.id;
                 return (
                   <div key={patientId} className="px-6 py-4 flex items-center justify-between gap-4">

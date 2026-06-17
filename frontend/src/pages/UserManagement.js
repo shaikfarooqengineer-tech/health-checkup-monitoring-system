@@ -23,16 +23,16 @@ const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
 export default function UserManagement() {
   const { isAdmin, isSuperAdmin, isHospitalAdmin, canCreate } = usePermissions();
-  const [users,     setUsers]     = useState([]);
-  const [filtered,  setFiltered]  = useState([]);
-  const [loading,   setLoading]   = useState(true);
+  const [users, setUsers] = useState([]);
+  const [filtered, setFiltered] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
-  const [search,    setSearch]    = useState("");
+  const [search, setSearch] = useState("");
 
   // Edit / Delete state
-  const [editUser,   setEditUser]   = useState(null);
+  const [editUser, setEditUser] = useState(null);
   const [deleteUser, setDeleteUser] = useState(null);
-  const [deleting,   setDeleting]   = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   // ─── Load users ───────────────────────────────────────────────────────────
   useEffect(() => {
@@ -45,7 +45,7 @@ export default function UserManagement() {
           setFiltered(data);
         } else toast.error("Failed to load users");
       } catch { toast.error("Network error"); }
-      finally  { setLoading(false); }
+      finally { setLoading(false); }
     };
     load();
   }, []);
