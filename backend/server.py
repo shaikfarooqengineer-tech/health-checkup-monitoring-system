@@ -678,6 +678,7 @@ async def resolve_telemetry(patient_id: str) -> dict:
             "is_online": False
         }
 
+
     # Extract clean epochs from MongoDB Int64 / $numberLong representations (millis vs seconds)
     def extract_epoch(doc: dict) -> int:
         if not doc:
