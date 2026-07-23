@@ -281,11 +281,9 @@ export default function Devices() {
           </Button>
         )}
 
-        <button
-          onClick={() => setDeleteDevice(d)}
-          className="text-red-500 hover:text-red-700"
+        <button variant="ghost" size="icon" onClick={() => setDeleteDevice(d)}
         >
-          <Trash2 className="w-4 h-4" />
+          <Trash2 className="w-4 h-4 text-red-500" />
         </button>
 
       </div>
