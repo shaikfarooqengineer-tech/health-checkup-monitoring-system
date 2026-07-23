@@ -596,6 +596,7 @@ async def invalidate_device_cache(device_serial: str):
         except Exception as e:
             logger.error(f"Failed to clear cache for {device_serial}: {e}")
 
+
 # ══════════════════════════════════════════════════════════════════════════════
 # PHASE 2 — DEVICE SERVICE HELPERS & REAL-TIME CACHING
 # ══════════════════════════════════════════════════════════════════════════════
