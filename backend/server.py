@@ -2469,6 +2469,7 @@ logger.info(f"CORS allowed_origins={_allowed_origins}")
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_origins=_allowed_origins,
     allow_methods=["*"],
