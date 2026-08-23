@@ -1,0 +1,313 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# FILE: backend/services/telemetry_service.py
+# PURPOSE: O(1) telemetry resolver, cache invalidation, data normalizers, and validators.
+# ══════════════════════════════════════════════════════════════════════════════
+
+import json
+import logging
+import asyncio
+from datetime import datetime, timezone
+from fastapi import HTTPException
+
+from backend.models import User, UserRole
+from backend.db.mongo import db, telemetry_db
+from backend.db.valkey_client import valkey_manager
+
+logger = logging.getLogger(__name__)
+
+# Time window constant mapping for telemetry history queries
+WINDOW_MAP = {
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "3h": 10800,
+    "6h": 21600,
+    "12h": 43200,
+    "24h": 86400
+}
+
+
+async def invalidate_device_cache(device_serial: str):
+    """
+    Clears the distributed Valkey cache whenever a device is assigned or unassigned.
+    Forces all AWS nodes/containers to pull the fresh assignment from MongoDB.
+    """
+    if valkey_manager.client:
+        try:
+            await valkey_manager.client.delete(f"route:{device_serial}")
+            logger.info(f"Cleared distributed routing cache for device: {device_serial}")
+        except Exception as e:
+            logger.error(f"Failed to clear cache for {device_serial}: {e}")
+
+
+async def resolve_telemetry(patient_id: str) -> dict:
+    """
+    Queries Valkey memory cache for real-time vitals, sleep, and alerts.
+    Falls back to concurrent MongoDB queries if the cache expires.
+    Injects precise online/offline status dynamically without database polling.
+    """
+    if db is None or telemetry_db is None:
+        return {
+            "source": "empty", 
+            "no_device": True, 
+            "device_type": "sleep_monitor",
+            "reason": "Database unavailable"
+        }
+
+    device = await db.devices.find_one(
+        {"assigned_patient_id": patient_id},
+        {"_id": 0}
+    )
+    if not device:
+        return {
+            "source": "empty",
+            "no_device": True,
+            "device_type": "sleep_monitor",
+            "reason": "No device assigned to this patient"
+        }
+
+    device_serial = device["device_serial"]
+    device_type = device.get("device_type") or "sleep_monitor"
+
+    vitals_doc, sleep_doc, alerts_doc = None, None, None
+
+    # 1. OPTIMIZATION: Ultra-fast RAM MGET for completely reducing Dashboard Latency
+    if valkey_manager.client:
+        try:
+            keys = [
+                f"telemetry:vitals:{device_serial}",
+                f"telemetry:sleep:{device_serial}",
+                f"telemetry:alerts:{device_serial}"
+            ]
+            cached_vals = await valkey_manager.client.mget(keys)
+            if cached_vals[0]: vitals_doc = json.loads(cached_vals[0])
+            if cached_vals[1]: sleep_doc = json.loads(cached_vals[1])
+            if cached_vals[2]: alerts_doc = json.loads(cached_vals[2])
+        except Exception as e:
+            logger.warning(f"Valkey cache read failed for {device_serial}: {e}")
+
+    # 2. OPTIMIZATION: Run concurrent MongoDB Fallback Queries if Cache is completely empty
+    if not vitals_doc and not sleep_doc and not alerts_doc:
+        vitals_task = telemetry_db.vitals.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
+        sleep_task = telemetry_db.sleep.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
+        alerts_task = telemetry_db.alerts.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
+
+        vitals_doc, sleep_doc, alerts_doc = await asyncio.gather(vitals_task, sleep_task, alerts_task)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # CRITICAL DEPENDENCY: DYNAMIC MONGO/VALKEY UNWRAPPING GUARD
+    # If the documents are wrapped in our Event Envelope pattern, we unwrap them
+    # concurrently here to ensure extraction logic and chart history remain 100% flat.
+    # ──────────────────────────────────────────────────────────────────────────
+    if vitals_doc and "payload" in vitals_doc:
+        vitals_doc = {**vitals_doc["payload"], "event_type": vitals_doc.get("event_type"), "device_id": vitals_doc.get("device_id") or device_serial}
+    if sleep_doc and "payload" in sleep_doc:
+        sleep_doc = {**sleep_doc["payload"], "event_type": sleep_doc.get("event_type"), "device_id": sleep_doc.get("device_id") or device_serial}
+    if alerts_doc and "payload" in alerts_doc:
+        alerts_doc = {**alerts_doc["payload"], "event_type": alerts_doc.get("event_type"), "device_id": alerts_doc.get("device_id") or device_serial}
+
+    # Trigger safe early return overlay if no telemetry frames exist across any collection
+    if not vitals_doc and not sleep_doc and not alerts_doc:
+        return {
+            "source": "empty",
+            "no_device": False,
+            "device_serial": device_serial,
+            "device_type": device_type,
+            "reason": "Device assigned but no telemetry received yet",
+            "is_online": False
+        }
+
+    # Extract clean epochs from MongoDB Int64 / $numberLong representations (millis vs seconds)
+    def extract_epoch(doc: dict) -> int:
+        if not doc:
+            return 0
+        epoch_val = doc.get("epoch")
+        if epoch_val and isinstance(epoch_val, (int, float)):
+            return int(epoch_val // 1000) if epoch_val > 9999999999 else int(epoch_val)
+            
+        ts_val = doc.get("ts")
+        if ts_val:
+            if isinstance(ts_val, dict) and "$numberLong" in ts_val:
+                val = int(ts_val["$numberLong"])
+                return val // 1000 if val > 9999999999 else val
+            elif isinstance(ts_val, (int, float)):
+                return int(ts_val // 1000) if ts_val > 9999999999 else int(ts_val)
+        return 0
+
+    vitals_epoch = extract_epoch(vitals_doc)
+    sleep_epoch = extract_epoch(sleep_doc)
+    alerts_epoch = extract_epoch(alerts_doc)
+
+    # Establish the most recent active epoch
+    max_epoch = max(vitals_epoch, sleep_epoch, alerts_epoch)
+    if max_epoch <= 0:
+        max_epoch = int(datetime.now(timezone.utc).timestamp())
+
+    iso_timestamp = datetime.fromtimestamp(max_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 3. OPTIMIZATION: Real-time latency check for TRUE online/offline Status Tracking
+    current_epoch = int(datetime.now(timezone.utc).timestamp())
+    is_online = (current_epoch - max_epoch) < 60  # Marked Offline if silent for 60 seconds
+
+    # Map fields safely into the frontend contract dictionary
+    merged = {
+        "device_id": device_serial,
+        "device_type": device_type,  
+        "epoch": max_epoch,
+        "iso_timestamp": iso_timestamp,
+        "schema": "vitals",
+        "is_online": is_online,
+        
+        # Existing Vital Fields...
+        "hr": vitals_doc.get("hr") if vitals_doc else None,
+        "br": vitals_doc.get("br") if vitals_doc and vitals_doc.get("br") is not None else (vitals_doc.get("rr") if vitals_doc else None),
+        "bp": vitals_doc.get("bp") if vitals_doc and vitals_doc.get("bp") is not None else ({"systolic": vitals_doc.get("sys"), "diastolic": vitals_doc.get("dia")} if vitals_doc and (vitals_doc.get("sys") is not None or vitals_doc.get("dia") is not None) else None),
+        "temp": vitals_doc.get("temp") if vitals_doc else None,
+        "spo2": vitals_doc.get("spo2") if vitals_doc and vitals_doc.get("spo2") is not None else (vitals_doc.get("bh") if vitals_doc else None),
+        "lx": vitals_doc.get("lux") if vitals_doc and vitals_doc.get("lux") is not None else (vitals_doc.get("lx", 0.0) if vitals_doc else 0.0),
+        "human_detected": vitals_doc.get("human_detected") if vitals_doc and vitals_doc.get("human_detected") is not None else (vitals_doc.get("hu", False) if vitals_doc else False),
+        "distance": vitals_doc.get("distance") if vitals_doc and vitals_doc.get("distance") is not None else (vitals_doc.get("di", 0.0) if vitals_doc else 0.0),
+        "uptime_ms": vitals_doc.get("uptime_ms", 0) if vitals_doc else 0,
+        
+        # Alert Payload Fields Mapping
+        "al": alerts_doc.get("al", "OK") if alerts_doc else "OK",
+        "fl": alerts_doc.get("fl", False) if alerts_doc else False,
+        "fs": alerts_doc.get("fs", "NONE") if alerts_doc else "NONE",
+        "bx": alerts_doc.get("bx", False) if alerts_doc else False,
+        "im": alerts_doc.get("im", False) if alerts_doc else False,
+        "po": alerts_doc.get("po", False) if alerts_doc else False,
+        "dt": alerts_doc.get("dt", False) if alerts_doc else False,
+        "rl": alerts_doc.get("rl", False) if alerts_doc else False,
+        "mp": alerts_doc.get("mp", False) if alerts_doc else False,
+        
+        # Sleep Payload Fields Mapping
+        "sa": sleep_doc.get("sa", False) if sleep_doc else False,
+        "sg": sleep_doc.get("sg", "UNKNOWN") if sleep_doc else "UNKNOWN",
+        "qq": sleep_doc.get("qq") if sleep_doc else (sleep_doc.get("bb") if sleep_doc else None),
+        "di": sleep_doc.get("di", False) if sleep_doc else False,
+        "sr": sleep_doc.get("sr", False) if sleep_doc else False,
+        "sleeping": False,
+    }
+
+    # Order our available collection documents chronologically to overlay values sequentially
+    docs_with_epochs = []
+    if vitals_doc:
+        docs_with_epochs.append((vitals_epoch, vitals_doc))
+    if sleep_doc:
+        docs_with_epochs.append((sleep_epoch, sleep_doc))
+    if alerts_doc:
+        docs_with_epochs.append((alerts_epoch, alerts_doc))
+
+    # Sort ascending so newest documents' properties overwrite older ones
+    docs_with_epochs.sort(key=lambda x: x[0])
+
+    for _, doc in docs_with_epochs:
+        for k, v in doc.items():
+            if k == "_id":
+                continue
+            # Let the outer frame construct and own timestamps
+            if k in ["epoch", "ts", "iso_timestamp", "iso"]:
+                continue
+            merged[k] = v
+
+    # Post-merge key validation checks (Specifically guard device_type)
+    final_device_type = merged.get("device_type") or merged.get("dv") or device_type
+    if not isinstance(final_device_type, str) or not final_device_type.strip():
+        final_device_type = "sleep_monitor"
+    merged["device_type"] = final_device_type
+
+    # Force fallback support for nested structures
+    if "bp" not in merged and "bp" in (vitals_doc or {}):
+        merged["bp"] = vitals_doc["bp"]
+    if "temp" not in merged and "temp" in (vitals_doc or {}):
+        merged["temp"] = vitals_doc["temp"]
+    if "spo2" not in merged and "spo2" in (vitals_doc or {}):
+        merged["spo2"] = vitals_doc["spo2"]
+
+    # Normalize state triggers
+    if "sg" in merged:
+        merged["sleeping"] = merged["sg"] != "AWAKE"
+
+    merged["heartbeat_confidence"] = float(merged.get("heartbeat_confidence", merged.get("cf", 90.0)))
+    merged["breath_confidence"] = float(merged.get("breath_confidence", merged.get("cf", 85.0)))
+    merged["confidence"] = float(merged.get("confidence", merged.get("cf", 0.95)))
+    
+    if "sleep_quality" not in merged and "sq" in merged:
+        merged["sleep_quality"] = merged["sq"]
+    merged["source"] = "live"
+    merged["no_device"] = False
+
+    return merged
+
+
+def validate_device_available(device_doc: dict):
+    """Raises 409 if device is already assigned to a patient."""
+    if device_doc.get("assigned_patient_id") is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Device is already assigned to patient {device_doc['assigned_patient_id']}"
+        )
+
+
+async def validate_patient_has_no_device(patient_id: str):
+    """Raises 409 if the patient already has an active device."""
+    if db is None:
+        return
+    existing = await db.devices.find_one(
+        {"assigned_patient_id": patient_id},
+        {"_id": 0, "device_serial": 1}
+    )
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Patient already has an active device: {existing['device_serial']}"
+        )
+
+
+def validate_hospital_match(current_user: User, device_doc: dict):
+    """Raises 403 if non-superadmin user's hospital doesn't match the device's hospital."""
+    if current_user.role == UserRole.SUPERADMIN:
+        return
+    if device_doc.get("hospital_id") != current_user.hospital_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Device does not belong to your hospital"
+        )
+
+
+def can_assign_devices_check(user: User):
+    """Raises 403 unless user is superadmin, hospital_admin, or staff with can_assign_devices=True."""
+    if user.role in [UserRole.SUPERADMIN, UserRole.HOSPITAL_ADMIN]:
+        return
+    if user.role == UserRole.STAFF and user.can_assign_devices:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="You do not have permission to assign devices to patients"
+    )
+
+
+def normalize_telemetry_point(doc: dict) -> dict:
+    """Standardizes disparate hardware shortcodes into clean output formats including Zeros."""
+    iso_val = doc.get("iso_timestamp") or doc.get("iso")
+    if not iso_val and doc.get("ts"):
+        ts_val = doc["ts"]
+        if isinstance(ts_val, dict) and "$numberLong" in ts_val:
+            ts_val = int(ts_val["$numberLong"])
+        iso_val = datetime.fromtimestamp(ts_val / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return {
+        "event_id": doc.get("event_id"),
+        "epoch": doc.get("epoch"),
+        "timestamp": iso_val or datetime.now(timezone.utc).isoformat(),
+        "iso_timestamp": iso_val,
+        "hr": doc.get("hr") or doc.get("heart_rate") or doc.get("pulse") or 0,
+        "spo2": doc.get("spo2") or doc.get("oxygen") or 0,
+        "br": doc.get("br") or doc.get("rr") or doc.get("resp_rate") or 0,
+        "temp": doc.get("temp") or doc.get("temperature") or 0,
+        "al": doc.get("al") or "OK",
+        "heartbeat_confidence": doc.get("heartbeat_confidence") or 0,
+        "breath_confidence": doc.get("breath_confidence") or 0,
+        "sleep_quality": doc.get("sleep_quality") or 0
+    }
