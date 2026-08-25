@@ -285,7 +285,7 @@ async def _resolve_berry_device(device: dict) -> dict:
             logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
 
     if not doc:
-        doc = await telemetry_db.["berry_vitals"].find_one(
+        doc = await telemetry_db["berry_vitals"].find_one(
             {"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0}
         )
 
