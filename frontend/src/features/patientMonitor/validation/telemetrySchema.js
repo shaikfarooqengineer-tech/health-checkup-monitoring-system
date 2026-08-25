@@ -12,6 +12,50 @@ import { z } from "zod";
  * Schema relaxed on event_id, device_type, and device_id to safely support
  * offline fallback/empty packets without discarding validation runs.
  */
+const BerryDeviceSchema = z.object({
+  device_id: z.string().optional(),
+  device_type: z.literal("BM").optional(),
+  is_online: z.boolean().optional(),
+  source: z.string().optional(),
+  iso_timestamp: z.string().optional(),
+  epoch: z.number().optional(),
+  ts: z.number().optional(),
+
+  // Physiological vitals
+  hr: z.number().nullable().optional(),
+  rr: z.number().nullable().optional(),
+  sys: z.number().nullable().optional(),
+  dia: z.number().nullable().optional(),
+  mean_bp: z.number().nullable().optional(),
+  cuff_pressure: z.number().nullable().optional(),
+  spo2: z.number().nullable().optional(),
+  temp: z.number().nullable().optional(),
+
+  // Clinical / AI risk scores
+  news2_score: z.number().nullable().optional(),
+  news2_band: z.string().nullable().optional(),
+  cardiac_risk_label: z.string().nullable().optional(),
+  cardiac_risk_probability: z.number().nullable().optional(),
+  final_risk_level: z.string().nullable().optional(),
+  final_explanation: z.string().nullable().optional(),
+
+  // Wave batches
+  ecg_wave_batch: z.array(z.number()).optional(),
+  spo2_wave_batch: z.array(z.number()).optional(),
+}).passthrough();
+
+const SleepMonitorDeviceSchema = z.object({
+  device_id: z.string().optional(),
+  device_type: z.string().optional(),
+  is_online: z.boolean().optional(),
+  hr: z.number().nullable().optional(),
+  br: z.number().nullable().optional(),
+  sg: z.string().nullable().optional(),
+  qq: z.number().nullable().optional(),
+  fl: z.boolean().optional(),
+  fs: z.string().nullable().optional(),
+}).passthrough();
+
 export const TelemetrySchema = z.object({
   _id:                  z.any().optional(),
   event_id:             z.string().optional(), // 🌟 Made optional to support offline envelopes
@@ -71,6 +115,11 @@ export const TelemetrySchema = z.object({
   qq:                   z.number().nullable().optional(),
   di:                   z.union([z.boolean(), z.number()]).nullable().optional(),
   sr:                   z.boolean().nullable().optional(),
+
+  devices: z.object({
+    sleep_monitor: SleepMonitorDeviceSchema.optional(),
+    BM: BerryDeviceSchema.optional(),
+  }).optional(),
 }).passthrough(); // Passthrough remains as final structural safety net
 
 /**

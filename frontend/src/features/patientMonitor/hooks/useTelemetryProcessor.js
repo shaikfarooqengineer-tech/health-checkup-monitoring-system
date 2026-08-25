@@ -19,6 +19,8 @@ import {
   TEMP_FEVER,
 } from "../utils/docHelpers";
 
+const WAVE_MAX_POINTS = 300;
+
 // ─── Alert Derivation Config ────────────────────────────────────────────────
 
 const FLAG_ALERT_MAP = [
@@ -46,6 +48,8 @@ export function useTelemetryProcessor() {
   const [connectionDoc, setConnectionDoc]   = useState(null);
   const [hrHistory, setHrHistory]           = useState([]);
   const [rrHistory, setRrHistory]           = useState([]);
+  const [ecgWaveHistory, setEcgWaveHistory]   = useState([]);
+  const [spo2WaveHistory, setSpo2WaveHistory] = useState([]);
   const [alertLog, setAlertLog]             = useState([]);
   const [lastUpdate, setLastUpdate]         = useState(null);
 
@@ -172,6 +176,14 @@ export function useTelemetryProcessor() {
       });
     }
 
+    if (newDoc.devices?.BM?.ecg_wave_batch) {
+      setEcgWaveHistory(prev => [...prev, ...newDoc.devices.BM.ecg_wave_batch].slice(-WAVE_MAX_POINTS));
+    }
+
+    if (newDoc.devices?.BM?.spo2_wave_batch) {
+      setSpo2WaveHistory(prev => [...prev, ...newDoc.devices.BM.spo2_wave_batch].slice(-WAVE_MAX_POINTS));
+    }
+
     // ── Alert derivation from flag transitions ───────────────────────────
 
     const newAlerts = [];
@@ -191,6 +203,40 @@ export function useTelemetryProcessor() {
         });
       }
       prevFlags[field] = current;
+    }
+
+    // NEWS2 Score / Cardiac Risk Alerts on transition
+    const bmDevice = newDoc.devices?.BM;
+    const news2Score = bmDevice?.news2_score;
+    const news2Band = bmDevice?.news2_band;
+    const cardiacRiskLabel = bmDevice?.cardiac_risk_label;
+
+    if (news2Score != null) {
+      if (prevFlags._news2_score !== news2Score) {
+        if (news2Score > 0) {
+          newAlerts.push({
+            id: `${newDoc.event_id || "alert"}_news2_${news2Score}`,
+            message: `Clinical Alert: NEWS2 Score is ${news2Score} (${news2Band || "Unknown"})`,
+            severity: news2Score >= 5 ? "HIGH" : (news2Score >= 3 ? "MEDIUM" : "LOW"),
+            time: isoTime,
+          });
+        }
+      }
+      prevFlags._news2_score = news2Score;
+    }
+
+    if (cardiacRiskLabel != null) {
+      if (prevFlags._cardiac_risk_label !== cardiacRiskLabel) {
+        if (cardiacRiskLabel !== "Normal Rhythm") {
+          newAlerts.push({
+            id: `${newDoc.event_id || "alert"}_cardiac_${cardiacRiskLabel}`,
+            message: `Cardiac Risk Alert: ${cardiacRiskLabel}`,
+            severity: "HIGH",
+            time: isoTime,
+          });
+        }
+      }
+      prevFlags._cardiac_risk_label = cardiacRiskLabel;
     }
 
     // al field alerts
@@ -260,5 +306,7 @@ export function useTelemetryProcessor() {
     lastUpdate,
     processDoc,
     initializeHistory,
+    ecgWaveHistory,
+    spo2WaveHistory,
   };
 }

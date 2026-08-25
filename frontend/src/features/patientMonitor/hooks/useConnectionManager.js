@@ -73,6 +73,51 @@ const initialConnState = {
   retryCount: 0,
 };
 
+export function isFrameAdvancing(prevEpochs, frame) {
+  const nextEpochs = { ...prevEpochs };
+  let advancing = false;
+
+  if (!frame.devices) {
+    // Legacy shape: check flat epoch
+    if (frame.epoch != null) {
+      if (frame.epoch > (prevEpochs.flat ?? -1)) {
+        nextEpochs.flat = frame.epoch;
+        advancing = true;
+      }
+    } else {
+      advancing = true;
+    }
+  } else {
+    // New shape: check sleep_monitor and BM epochs
+    const sm = frame.devices.sleep_monitor;
+    const bm = frame.devices.BM;
+
+    let smAdvancing = false;
+    let bmAdvancing = false;
+
+    if (sm && sm.epoch != null) {
+      if (sm.epoch > (prevEpochs.sleep_monitor ?? -1)) {
+        nextEpochs.sleep_monitor = sm.epoch;
+        smAdvancing = true;
+      }
+    }
+    if (bm && bm.epoch != null) {
+      if (bm.epoch > (prevEpochs.BM ?? -1)) {
+        nextEpochs.BM = bm.epoch;
+        bmAdvancing = true;
+      }
+    }
+
+    if (smAdvancing || bmAdvancing) {
+      advancing = true;
+    } else if ((!sm || sm.epoch == null) && (!bm || bm.epoch == null)) {
+      advancing = true;
+    }
+  }
+
+  return { advancing, nextEpochs };
+}
+
 // ─── Structured Logger ──────────────────────────────────────────────────────
 
 function createLogger(patientId, docRef) {
@@ -117,7 +162,7 @@ export function useConnectionManager(patientId) {
   const staleWatchdogRef    = useRef(null);
   const isMounted          = useRef(true);
   const retryCountRef      = useRef(0);
-  const latestEpoch        = useRef(-1);
+  const latestEpochsRef    = useRef({ flat: -1, sleep_monitor: -1, BM: -1 });
   const lastTelemetryAt    = useRef(null);
   const lastPongAt         = useRef(Date.now());
   const docRef             = useRef(null);
@@ -193,12 +238,13 @@ export function useConnectionManager(patientId) {
 
     const doc = result.data;
 
-    // FIX 6 — Packet ordering: discard stale/duplicate epochs
-    if (doc.epoch != null && doc.epoch <= latestEpoch.current) {
-      log.warn("packet_discarded_stale", { docEpoch: doc.epoch, latestEpoch: latestEpoch.current });
+    // FIX 6 — Packet ordering: discard stale/duplicate epochs per device-type
+    const { advancing, nextEpochs } = isFrameAdvancing(latestEpochsRef.current, doc);
+    if (!advancing) {
+      log.warn("packet_discarded_stale", { doc, latestEpochs: latestEpochsRef.current });
       return;
     }
-    if (doc.epoch != null) latestEpoch.current = doc.epoch;
+    latestEpochsRef.current = nextEpochs;
 
     if (!isMounted.current) return;
 
@@ -418,9 +464,15 @@ export function useConnectionManager(patientId) {
           return;
         }
 
-        // Telemetry packet
-        log.info("ws_message_received");
-        processPacket(data);
+        if (data.type === "telemetry_update") {
+          // Telemetry packet
+          log.info("ws_message_received");
+          processPacket(data);
+          return;
+        }
+
+        // Unknown type
+        log.warn("ws_unknown_frame_type", { type: data.type, raw: data });
       } catch (err) {
         log.error("ws_message_received", { error: err.message, raw: event.data?.slice(0, 200) });
       }
@@ -490,7 +542,7 @@ export function useConnectionManager(patientId) {
     log.info("ws_connect_attempt", { trigger: "manual" });
     stopAll();
     retryCountRef.current = 0;
-    latestEpoch.current = -1;
+    latestEpochsRef.current = { flat: -1, sleep_monitor: -1, BM: -1 };
     dispatch({ type: "MANUAL_RETRY" });
     connectWebSocket();
   }, [stopAll, connectWebSocket, log]);

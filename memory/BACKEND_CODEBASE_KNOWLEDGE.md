@@ -923,3 +923,88 @@ This decision is a permanent architectural rule to ensure:
 
 No functional code was modified as part of this audit.
 
+---
+
+## 51. Phase 1 Execution: Data Models & Multi-Device Validation Rules
+
+### Compound Index Migration
+- **Collection**: `db.devices`
+- **Migration**: Dropped legacy single-field unique index on `assigned_patient_id` during startup.
+- **New Index**: Created a compound unique partial index `uniq_patient_device_type` on `[("assigned_patient_id", 1), ("device_type", 1)]` with `partialFilterExpression: {"assigned_patient_id": {"$type": "string"}}`. This enforces that a patient cannot be assigned multiple active devices of the same type, while allowing unlimited unassigned devices of any type in the pool.
+
+### Extended Data Models
+- **DeviceType**: Added string Enum for device types (`sleep_monitor` and `BM`).
+- **DeviceCreate**: Updated Pydantic validator to restrict `device_type` strictly to the allowed Enum values.
+- **BerryTelemetryPayload**: Implemented full Pydantic schema model matching the high-fidelity Berry reference payload structure.
+
+### Validation Rules
+- **validate_patient_has_no_device(patient_id, device_type)**: Refactored database querying to filter by specific `device_type`, handling legacy records without an explicit type as `sleep_monitor`. Allows co-existence of exactly 1 `sleep_monitor` and 1 `BM` device for any patient.
+
+### Device Endpoints
+- **assign_patient**: Updated to invoke `validate_patient_has_no_device(patient_id, device_type)` and handle `MongoDuplicateKeyError` conflicts gracefully. Returns `{"message": "Device assigned to patient successfully", "device": updated}`.
+- **GET /api/patient/device**: Returns `devices` (all assigned devices) and `device` (the primary/default `sleep_monitor` device) to support backward compatibility.
+
+---
+
+## 52. Phase 2 Execution: Ingestion Pipeline & Multi-Device Telemetry Resolver
+
+- **Fixed Valkey Cache Key Priority**: Corrected cache key priority at both direct HTTP ingestion and Valkey subscriber loop call sites to prioritize `event_type` over `schema` (`event_type = payload.get("event_type") or payload.get("schema") or "vitals"`). This ensures that Berry monitor (`BM-` prefix) payloads cache under `telemetry:vitals:{device_serial}` rather than `telemetry:telemetry:{device_serial}`, resolving a caching key lookup mismatch.
+- **Refactored `resolve_telemetry(patient_id)`**: Re-engineered the function to query all active devices for the patient, resolve telemetry for each device scoped by type, populate the results in an additive `devices` map (`sleep_monitor`, `BM`), and return flat compatibility fields mapping to the patient's primary device (e.g. `sleep_monitor`) for zero frontend regression.
+- **Fixed Cache-Write Ordering in `ingest_telemetry`**: Reordered the ingestion sequence in `telemetry.py` so that the Valkey `setex` write is executed prior to calling `resolve_telemetry`. This guarantees that WebSocket broadcasts immediately capture the newly ingested data.
+- **Scoped History & Chart Queries**: Extended `/telemetry-history` and `/chart-history` to accept an optional `device_type` query parameter, defaulting to `sleep_monitor` and falling back to any assigned device if `sleep_monitor` is not assigned.
+- **Fixed `sync_single_device` Projection Bug**: Corrected the database projection in `background_tasks.py` to query `iso_timestamp`, `epoch`, and `ts` instead of `iso`. Added robust parsing logic to parse the timestamp value from these fields correctly and avoid falling back to the current server timestamp.
+
+---
+
+## 53. Phase 3 Execution: WebSocket & Real-Time Delivery Consistency
+
+- **Implemented `wrap_telemetry_frame` Helper**: Added a pure standalone helper function `wrap_telemetry_frame(patient_id, resolved)` to `backend/services/telemetry_service.py` to consistently format WebSocket frames.
+- **Unified WebSocket Stream Frames**: Updated WebSocket initial connection snapshot sends in `websocket_endpoint`, direct HTTP ingestion broadcasts in `ingest_telemetry`, and Valkey Pub/Sub subscriber broadcasts in `valkey_telemetry_subscriber` to wrap resolved telemetry payloads. Every WebSocket broadcast now yields a standard typed envelope: `{"type": "telemetry_update", "patient_id": "...", "timestamp": "...", ...resolved_metrics...}`.
+- **Overrode Hardware Mismatches**: Spread the wrapper fields (`type`, `patient_id`, `timestamp`) last inside `wrap_telemetry_frame` to override any same-named keys (like `patient_id: null`) that leak from raw telemetry payloads.
+- **Preserved Un-wrapped REST Polling**: Retained unwrapped returns on REST polling `/dashboard-stream` route to preserve compatibility.
+- **Resolved Fallback Race Condition**: Configured conditional awaiting of the async MongoDB writes in the direct HTTP ingestion path. If Valkey cache writing fails (e.g. during local dev with Redis down), the database write is awaited *before* invoking `resolve_telemetry()`, ensuring that the broadcast immediately reflects the newly ingested vital signs.
+
+---
+
+## 54. Berry Wearable Refactoring: Phase 1 & Phase 2 Migration (`berry-vitals`)
+
+### Phase 1: Database Indexing & Collection Isolation
+- **Non-Contact Collections Kept As-Is**: `telemetry_db.vitals`, `telemetry_db.sleep`, and `telemetry_db.alerts` retain their compound indexes `[("device_id", 1), ("ts", -1)]`.
+- **Dedicated Berry Collection Indexes**: Created dedicated compound indexes on `telemetry_db["berry-vitals"]` for `[("device_id", 1), ("ts", -1)]`, `[("device_id", 1), ("epoch", -1)]`, and `[("iso_timestamp", -1)]`.
+- **Compound Partial Unique Index**: Maintained `uniq_patient_device_type` on `db.devices` (`[("assigned_patient_id", 1), ("device_type", 1)]`) ensuring maximum 1 Non-Contact + 1 Wearable device per patient.
+
+### Phase 2: Ingestion Gateway Routing & Cache Isolation
+- **Endpoint**: `POST /api/telemetry/ingest` in `backend/routers/telemetry.py`.
+- **Dynamic Collection Routing**:
+  - `device_type == "BM"` or `data.collection == "berry-vitals"` routes persistence directly to `telemetry_db["berry-vitals"]`.
+  - Non-contact sensors continue routing to `vitals`, `sleep`, or `alerts`.
+- **Valkey Cache Key Namespace**:
+  - Berry Wearable cached under: `telemetry:berry-vitals:{device_serial}`.
+  - Non-Contact sensors cached under: `telemetry:{event_type}:{device_serial}`.
+- **Async Execution Pipeline**: Valkey write $\rightarrow$ Multi-device resolver & WebSocket broadcast $\rightarrow$ Async Mongo insert (`telemetry_db[target_collection]`) $\rightarrow$ Async `last_seen` timestamp update.
+
+---
+
+## 55. Berry Wearable Refactoring: Phase 4 Execution (`backend/services/background_tasks.py`)
+
+### Phase 4: Heartbeat Worker & Valkey Subscriber Routing
+- **Target File**: `backend/services/background_tasks.py`.
+- **Worker Collection Routing (`sync_single_device`)**:
+  - `device_type == "BM"` queries `telemetry_db["berry-vitals"]` for the latest document (`iso_timestamp`, `epoch`, `ts`).
+  - `device_type == "sleep_monitor"` queries `telemetry_db.vitals`.
+  - Timestamp conversion includes automatic millisecond-to-second parsing (`ep > 1e11`).
+- **Pub/Sub Subscriber Cache Isolation (`valkey_telemetry_subscriber`)**:
+  - Incoming Pub/Sub messages with `device_type == "BM"` or `raw_event_type == "berry-vitals"` route caching to `telemetry:berry-vitals:{device_serial}` with 3600s TTL.
+
+---
+
+## 56. Berry Wearable Refactoring: Phase 5 Execution (`backend/routers/telemetry.py`)
+
+### Phase 5: Telemetry History & Chart Query Scoping
+- **Target File**: `backend/routers/telemetry.py`.
+- **Endpoints**: `GET /api/patients/{patient_id}/telemetry-history` and `GET /api/patients/{patient_id}/chart-history`.
+- **Device-Scoped Routing**:
+  - Accepts optional `device_type` query parameter (`sleep_monitor` or `BM`).
+  - When `device_type == "BM"`, queries `telemetry_db["berry-vitals"]` collection.
+  - When `device_type == "sleep_monitor"` (or omitted default), queries `telemetry_db.vitals` collection.
+- **Normalization & Response Format**: Returns chronologically ordered (`reversed(raw_history)`), normalized data points (`normalize_telemetry_point`) with time window filtering (`WINDOW_MAP`).

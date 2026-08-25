@@ -210,7 +210,6 @@ The real-time streaming pipeline is implemented in [`useConnectionManager.js`](f
         |                                     |
         v                                     v
   Receive {type: "auth_ok"} <------- Server Validation
-        |
         +---> Start 25s Ping Timer
         +---> Process Telemetry Packets ---> Zod Validation ---> Update UI State
 ```
@@ -348,3 +347,47 @@ The **VitalSync Frontend** is a well-structured, production-ready React 19 SPA b
 
 A future `devices.sleep_monitor` and `devices.BM` key will appear additively on WebSocket (`/api/ws`) and dashboard stream (`/api/dashboard-stream`) payloads once Phase 2/3 ship, with zero impact to current field reads. There will be zero visual or rendering regression on the patient monitor console for single-device patients, and no immediate frontend modifications are required to preserve existing functionality.
 
+---
+
+## 19. Phase 1 Execution Addendum: Multi-Device Query API Contract
+
+- **API Note**: The `/api/patient/device` endpoint now returns a `devices` array containing all active device assignments for a patient, alongside the legacy `device` primary object. This allows frontend clients to query and map multiple active devices scoped by type.
+
+---
+
+## 20. Phase 2 Execution Addendum: Telemetry Stream Contracts & History APIs
+
+- **Telemetry Stream Contracts**: WebSocket streams (`/api/ws`) and dashboard polling loops (`/api/dashboard-stream`) now emit resolved payloads with an additive `devices` object mapping device types to their respective resolved metrics (e.g. `devices.sleep_monitor`, `devices.BM`). Top-level compatibility fields mapping to the primary device (e.g. `sleep_monitor`) are preserved to prevent visual regressions.
+- **History API Query Parameter**: `/api/patients/{id}/telemetry-history` and `/api/patients/{id}/chart-history` now support an optional `device_type` query parameter, enabling clients to filter historical vital metrics by hardware type.
+
+---
+
+## 21. Phase 3 Execution Addendum: Telemetry Stream Contracts
+
+- **WebSocket Telemetry Stream Frame Structure**: WebSocket streams (`/api/ws`) now deliver all live telemetry frames and the initial connection snapshot wrapped in a standardized typed envelope: `{"type": "telemetry_update", "patient_id": "...", "timestamp": "...", ...resolved_metrics...}`. The nested `devices` mapping (under `devices.sleep_monitor` and `devices.BM`) is fully integrated inside this frame.
+- **Polling Stream Exemption**: The HTTP GET `/api/dashboard-stream` REST polling route remains unwrapped (omitting the `"type"` header envelope wrapper) to support legacy polling behavior.
+
+---
+
+## 22. Phase 4 Execution: Frontend Transport & State Layer (Hooks)
+
+- **`telemetrySchema.js`**: Extended Zod schemas to define strict sub-schemas `BerryDeviceSchema` (for the single-schema BM devices) and `SleepMonitorDeviceSchema` (for sleep monitor devices) under the optional `devices` key, ensuring that hardware payload fields (e.g. `devices.BM.hr`) are type-checked rather than silently passing via `z.any()`. Left all top-level flat fields unchanged for legacy fallback capability.
+- **`useConnectionManager.js`**: Refactored the single-scalar `epoch <= latestEpoch` ordering guard to track epochs per-device-type using a new helper function `isFrameAdvancing(prevEpochs, frame)`. This resolves a critical regression where BM-only stream updates were discarded due to unchanged top-level epochs (sourced from sleep_monitor devices). Added frame-type filtering to only process WebSocket payloads explicitly typed `"telemetry_update"`, with unknown types ignored and logged.
+- **`useTelemetryProcessor.js`**: Integrated `devices` passthrough on the `liveDoc` state. Added `ecgWaveHistory` and `spo2WaveHistory` circular buffers with a fixed cap of `WAVE_MAX_POINTS = 300` that populate only from active streaming batches (no history param backfill in this phase). Implemented transition-based clinical risk alerts for `news2_score` and `cardiac_risk_label` changes, logging transitions only on state changes.
+- **BM-Only Patient Gotcha**: Explicitly documented that for BM-only patients, legacy flat fields (e.g. `liveDoc.hr`) remain falsy or undefined by design. Cross-population is avoided to prevent visual interference with Phase 5's dedicated BM card layouts.
+
+---
+
+## 23. Phase 5 Execution: Tab-Based Multi-Device Dashboard Architecture
+
+- **`PatientMonitor.js`**: Refactored the dashboard routing and layouts to implement a Tab Bar when `isDual === true` (both sleep_monitor and BM assigned), allowing seamless switching between Non-Contact Sleep Monitor and Berry Wearable Monitor tabs. The Tab Bar is dynamically hidden when `isDual === false`. Applies identically across both clinical `/monitor/:patientId` and patient-facing `/my-health` views. Unconditionally hoisted all Hooks to the top level of the component, resolving early return React lifecycle violations.
+- **`VitalsGrid.jsx`**: Refactored to support a strict data isolation model gated by `deviceType`. Gating isolates Non-Contact sleep staging, Bed Exit/Presence, Distance, and Room Environment under the sleep_monitor view, while isolating SpO2, Blood Pressure, Temp, NEWS2, and AI Rhythm analysis under the BM view.
+- **`<EcgWaveformPanel />` & `<Spo2PlethChart />`**: Updated with an `activeTab` prop to return `null` when the active tab is not `"BM"`, preventing high-frequency waveform processing overhead on the sleep monitor view.
+- **`Devices.js`**: Refactored the registration modal to select type via a select dropdown, and patient assignment modal to omit client-side type payloads (derived server-side) while displaying candidate device type labels and surfacing 409 database conflicts verbatim.
+- **Aesthetic & Diagnostic Verification**: Prohibited colors (#3d1f2e or #1e1712) were strictly avoided. Dynamic tab visibility and strict data isolation have been verified via passing Jest tests.
+
+---
+
+## 24. Phase 5 Fixes: Defensive Formatting
+
+- **VitalsGrid Defensive Formatting**: Fixed a `TypeError: distanceVal.toFixed is not a function` runtime crash caused by inconsistent telemetry payload types (e.g., `{di: false}` vs `{di: 0.46}`). Applied strict defensive guards (`!= null && typeof val !== "boolean" && !isNaN(Number(val))`) across all `.toFixed()` usages in `VitalsGrid.jsx` (specifically for distance, sleep quality, cardiac risk probability, heartbeat confidence, and breath confidence), ensuring graceful fallbacks.

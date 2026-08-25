@@ -20,7 +20,7 @@ from backend.db.valkey_client import valkey_manager
 from backend.core.security import get_current_user
 from backend.core.connection_manager import manager, event_bus
 from backend.services.telemetry_service import (
-    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP
+    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP, wrap_telemetry_frame
 )
 
 logger = logging.getLogger(__name__)
@@ -34,48 +34,51 @@ router = APIRouter(tags=["telemetry"])
 
 @router.post("/telemetry/ingest", status_code=202)
 async def ingest_telemetry(data: IngestionPayload):
-    """
-    Direct high-speed HTTP telemetry ingest endpoint.
-    Maintains clean flat format for real-time events.
-    """
+    """Direct high-speed HTTP telemetry ingest endpoint with dedicated BM routing."""
     if db is None or telemetry_db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
-        
+
     device = await db.devices.find_one(
         {"device_serial": data.device_serial},
         {"_id": 0, "assigned_patient_id": 1, "device_type": 1}
     )
     patient_id = device.get("assigned_patient_id") if device else None
+    device_type = device.get("device_type", "sleep_monitor") if device else "sleep_monitor"
 
     data.payload["device_id"] = data.device_serial
     server_ts = datetime.now(timezone.utc).isoformat()
     data.payload["server_ts"] = server_ts
 
-    if patient_id:
-        event_payload = {
-            **data.payload,
-            "source": "live",
-            "device_type": device.get("device_type", "sleep_monitor")
-        }
-        event_payload.pop("_id", None)
-        await event_bus.publish(patient_id, event_payload)
+    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION
+    if device_type == "BM" or data.collection == "berry-vitals":
+        target_collection = "berry-vitals"
+        cache_event_type = "berry-vitals"
+    else:
+        allowed_collections = ["vitals", "sleep", "alerts"]
+        target_collection = data.collection if data.collection in allowed_collections else "vitals"
+        cache_event_type = data.payload.get("event_type") or data.payload.get("schema") or target_collection
 
-    # Cache payload flat representation directly to Valkey
+    # 2. VALKEY CACHE WRITE FIRST (TTL 3600s)
     if valkey_manager.client:
         try:
-            event_type = data.payload.get("schema") or data.payload.get("event_type") or data.collection
+            cache_key = f"telemetry:{cache_event_type}:{data.device_serial}"
             await valkey_manager.client.setex(
-                f"telemetry:{event_type}:{data.device_serial}",
+                cache_key,
                 3600,
                 json.dumps(data.payload)
             )
         except Exception as e:
             logger.warning(f"Failed to cache ingest payload to Valkey: {e}")
 
-    # Fire background database inserts to maintain zero blockages on incoming connections
-    collection_name = data.collection if data.collection in ["vitals", "sleep", "alerts"] else "vitals"
-    asyncio.create_task(telemetry_db[collection_name].insert_one(data.payload))
+    # 3. RESOLVE & PUBLISH FULL AGGREGATE ENVELOPE TO WEBSOCKET BUS
+    if patient_id:
+        resolved = await resolve_telemetry(patient_id)
+        await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved))
 
+    # 4. PERSIST TO DEDICATED MONGO COLLECTION
+    asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
+
+    # 5. ASYNC DEVICE LAST_SEEN TIMESTAMP UPDATE
     if patient_id:
         asyncio.create_task(db.devices.update_one(
             {"device_serial": data.device_serial},
@@ -157,7 +160,7 @@ async def websocket_endpoint(
 
     try:
         initial_snapshot = await resolve_telemetry(target_patient_id)
-        await websocket.send_json(initial_snapshot)
+        await websocket.send_json(wrap_telemetry_frame(target_patient_id, initial_snapshot))
 
         while True:
             raw = await websocket.receive_text()
@@ -364,14 +367,16 @@ async def get_dashboard_stream(
 @router.get("/patients/{patient_id}/telemetry-history")
 @router.get("/patients/{patient_id}/chart-history")
 async def get_patient_telemetry_history(
-    patient_id: str, 
-    request: Request, 
+    patient_id: str,
+    request: Request,
     limit: int = Query(default=200, le=1000),
-    window: Optional[str] = Query(default=None)
+    window: Optional[str] = Query(default=None),
+    device_type: Optional[str] = Query(default=None),
 ):
     """
     Fetches historical telemetry logs for a patient's assigned device.
-    Supports Infinite Realtime Chart architecture mapping.
+    Supports Infinite Realtime Chart architecture mapping and dynamic collection routing
+    ('berry-vitals' for BM devices vs 'vitals' for Non-Contact devices).
     """
     if db is None or telemetry_db is None:
         return {"success": True, "count": 0, "history": []}
@@ -381,45 +386,44 @@ async def get_patient_telemetry_history(
         target_patient = await db.users.find_one({"user_id": patient_id})
         if target_patient and target_patient.get("hospital_id") != current_user.hospital_id:
             raise HTTPException(status_code=403, detail="Unauthorized access to patient history")
-            
-    device = await db.devices.find_one({"assigned_patient_id": patient_id})
+
+    # 1. RESOLVE TARGET DEVICE BASED ON DEVICE_TYPE QUERY PARAMETER
+    if device_type:
+        device = await db.devices.find_one(
+            {"assigned_patient_id": patient_id, "device_type": device_type}
+        )
+    else:
+        # Default to sleep_monitor, fallback to any assigned device if sleep_monitor is absent
+        device = await db.devices.find_one(
+            {"assigned_patient_id": patient_id, "device_type": "sleep_monitor"}
+        )
+        if not device:
+            device = await db.devices.find_one({"assigned_patient_id": patient_id})
+
     if not device:
         return {"success": True, "count": 0, "history": []}
-        
-    device_serial = device["device_serial"]
-    query = {"device_id": device_serial}
-    current_epoch = int(datetime.now(timezone.utc).timestamp())
 
-    if window:
-        if window not in WINDOW_MAP:
-            return Response(
-                content=json.dumps({"success": False, "message": "Invalid window parameter"}), 
-                status_code=400, media_type="application/json"
-            )
-        cutoff_epoch = current_epoch - WINDOW_MAP[window]
-        query["epoch"] = {"$gte": cutoff_epoch}
-        limit = 5000
-    
-    cursor = telemetry_db.vitals.find(
-        query,
-        projection={"_id": 0, "event_id": 1, "iso_timestamp": 1, "iso": 1, "ts": 1, "epoch": 1, "hr": 1, "br": 1, "spo2": 1, "heartbeat_confidence": 1, "breath_confidence": 1, "sleep_quality": 1, "payload": 1}
-    ).sort("epoch", -1).limit(limit)
-    
-    logs = await cursor.to_list(limit)
-    
-    history_points = []
-    for log in logs:
-        target_doc = log["payload"] if "payload" in log else log
-        if "epoch" not in target_doc and "epoch" in log:
-            target_point = {**target_doc, "epoch": log["epoch"], "event_id": log.get("event_id")}
-        else:
-            target_point = target_doc
-        history_points.append(normalize_telemetry_point(target_point))
-        
-    history_points.reverse()
-    
-    return {
-        "success": True,
-        "count": len(history_points),
-        "history": history_points
-    }
+    target_device_type = device.get("device_type", "sleep_monitor")
+    device_serial = device["device_serial"]
+
+    # 2. SELECT MONGO COLLECTION DYNAMICALLY
+    if target_device_type == "BM":
+        history_collection = telemetry_db["berry-vitals"]
+    else:
+        history_collection = telemetry_db.vitals
+
+    # 3. BUILD QUERY & TIME WINDOW CUTOFF FILTER
+    query = {"device_id": device_serial}
+    if window and window in WINDOW_MAP:
+        cutoff_epoch = int(datetime.now(timezone.utc).timestamp()) - WINDOW_MAP[window]
+        query["$or"] = [
+            {"epoch": {"$gte": cutoff_epoch}},
+            {"ts": {"$gte": cutoff_epoch}}
+        ]
+
+    # 4. EXECUTE MONGO QUERY AND NORMALIZE POINTS
+    cursor = history_collection.find(query, {"_id": 0}).sort("ts", -1).limit(limit)
+    raw_history = await cursor.to_list(length=limit)
+
+    normalized = [normalize_telemetry_point(doc) for doc in reversed(raw_history)]
+    return {"success": True, "count": len(normalized), "history": normalized}

@@ -14,12 +14,13 @@
 //   - Resilient, cross-env environment variable resolver
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { useEffect } from "react";
-import { useParams } from "react-router-dom";
+import { useEffect, useState, useMemo, useCallback } from "react";
+import { useParams, useNavigate } from "react-router-dom";
 import { WifiOff, RefreshCw, Radio } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/AuthContext";
 import { authFetch } from "@/utils/authFetch"; // Import the authenticated fetch wrapper
+import { usePermissions } from "@/hooks/usePermissions";
 
 // ─── Feature hooks & components ─────────────────────────────────────────────
 import { useConnectionManager } from "@/features/patientMonitor/hooks/useConnectionManager";
@@ -37,6 +38,8 @@ import SleepCard       from "@/features/patientMonitor/components/SleepCard";
 import ActivityCard    from "@/features/patientMonitor/components/ActivityCard";
 import DeviceCard      from "@/features/patientMonitor/components/DeviceCard";
 import FooterBar       from "@/features/patientMonitor/components/FooterBar";
+import EcgWaveformPanel from "@/features/patientMonitor/components/EcgWaveformPanel";
+import Spo2PlethChart   from "@/features/patientMonitor/components/Spo2PlethChart";
 
 // ─── Utility: Cross-Environment Variable Resolver ──────────────────────────
 
@@ -98,43 +101,75 @@ const relativeAge = (timestamp) => {
   return `${diffDay}d ago`;
 };
 
+// ─── Local Helper Components ───────────────────────────────────────────────
+
+function NoPatientSelectedState() {
+  return (
+    <div className="flex items-center justify-center min-h-[60vh]">
+      <div className="text-center max-w-md px-4">
+        <WifiOff className="w-14 h-14 text-rose-400 mx-auto mb-4 animate-bounce" />
+        <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100 mb-1">
+          No Patient Selected
+        </h2>
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Please select a valid patient profile to start monitoring.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 // ─── Component ──────────────────────────────────────────────────────────────
 
 export default function PatientMonitor() {
-  const { patientId: patientIdParam } = useParams();
+  // 1. Router & Context Hooks
+  const { patientId: urlPatientId } = useParams();
+  const navigate = useNavigate();
   const { user } = useAuth();
+  const { isPatient } = usePermissions();
 
-  // Resolve patient ID: URL param (admin view) ‖ own user_id (patient view)
-  const patientId = patientIdParam || user?.user_id;
+  // 2. Unconditional ID & Role Derivation (useMemo)
+  const targetPatientId = useMemo(() => {
+    if (isPatient && user?.user_id) return user.user_id;
+    return urlPatientId || user?.user_id || "";
+  }, [isPatient, user?.user_id, urlPatientId]);
 
-  // ── Connection manager — handles WS + polling + all production fixes ──
-  const { connState, manualRetry, onDocReceived } = useConnectionManager(patientId);
-
-  // ── Telemetry processor — accumulates charts + alerts ──
-  const { 
-    liveDoc, 
-    connectionDoc, 
-    hrHistory, 
-    rrHistory, 
-    alertLog, 
-    lastUpdate, 
+  // 3. Custom Transport & Telemetry Hooks (ALWAYS CALLED UNCONDITIONALLY)
+  const { connState, doc: rawIncomingDoc, manualRetry, onDocReceived } = useConnectionManager(targetPatientId);
+  const {
+    liveDoc,
+    connectionDoc,
+    hrHistory,
+    rrHistory,
+    ecgWaveHistory,
+    spo2WaveHistory,
+    alertLog,
+    lastUpdate,
     processDoc,
-    initializeHistory // Pulled from updated Phase 2 Hook
+    initializeHistory,
   } = useTelemetryProcessor();
 
-  // Wire: connection manager → telemetry processor
+  // 4. UI State Hooks (ALWAYS CALLED UNCONDITIONALLY)
+  const [activeTab, setActiveTab] = useState("sleep_monitor");
+  const [timeWindow, setTimeWindow] = useState("1h");
+
+  // 5. Effects & Callback Hooks (ALWAYS CALLED UNCONDITIONALLY)
+  useEffect(() => {
+    if (rawIncomingDoc) processDoc(rawIncomingDoc);
+  }, [rawIncomingDoc, processDoc]);
+
+  // Wire: connection manager → telemetry processor (Instantaneous callback ref loop)
   useEffect(() => {
     if (onDocReceived) {
       onDocReceived.current = processDoc;
     }
   }, [processDoc, onDocReceived]);
 
-  // ─── Load Historical Records on Mount (Phase 4 Task 1) ─────────────────────
   useEffect(() => {
     let active = true;
     const loadHistory = async () => {
       try {
-        const res = await authFetch(`${BACKEND_URL}/api/patients/${patientId}/telemetry-history`);
+        const res = await authFetch(`${BACKEND_URL}/api/patients/${targetPatientId}/telemetry-history`);
         if (res.ok && active) {
           const data = await res.json();
           initializeHistory(data.history || []);
@@ -144,25 +179,96 @@ export default function PatientMonitor() {
       }
     };
 
-    if (patientId) {
+    if (targetPatientId) {
       loadHistory();
     }
     return () => { active = false; };
-  }, [patientId, initializeHistory]);
+  }, [targetPatientId, initializeHistory]);
 
-  // ─── Loading / Hydration Guard State ────────────────────────────────────
-  if (!patientId) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4" />
-          <p className="text-slate-500 dark:text-slate-400 text-sm">Loading patient profile…</p>
-        </div>
-      </div>
-    );
+  // 6. Device Capability Derivations (useMemo)
+  const assignedDevices = useMemo(() => liveDoc?.devices || {}, [liveDoc?.devices]);
+  const hasSM = useMemo(() => {
+    if (liveDoc?.devices) return Boolean(liveDoc.devices.sleep_monitor);
+    return !liveDoc?.device_type || liveDoc?.device_type === "sleep_monitor";
+  }, [liveDoc?.devices, liveDoc?.device_type]);
+
+  const hasBM = useMemo(() => {
+    if (liveDoc?.devices) return Boolean(liveDoc.devices.BM);
+    return liveDoc?.device_type === "BM";
+  }, [liveDoc?.devices, liveDoc?.device_type]);
+
+  const isDual = useMemo(() => hasSM && hasBM, [hasSM, hasBM]);
+
+  // 7. Active Tab Synchronizer Effect (UNCONDITIONAL)
+  useEffect(() => {
+    if (hasBM && !hasSM) setActiveTab("BM");
+    else if (hasSM && !hasBM) setActiveTab("sleep_monitor");
+  }, [hasSM, hasBM]);
+
+  // 8. Active Telemetry Scoping (useMemo)
+  const activeTelemetry = useMemo(() => {
+    if (isDual) {
+      return activeTab === "BM"
+        ? assignedDevices.BM || {}
+        : assignedDevices.sleep_monitor || liveDoc;
+    }
+    if (hasBM) return assignedDevices.BM || liveDoc;
+    return assignedDevices.sleep_monitor || liveDoc;
+  }, [isDual, activeTab, assignedDevices, hasBM, liveDoc]);
+
+  // 9. Online Status Determination (useMemo)
+  const isDeviceOnline = useMemo(() => {
+    if (isDual) {
+      return activeTab === "BM"
+        ? Boolean(assignedDevices.BM?.is_online)
+        : Boolean(assignedDevices.sleep_monitor?.is_online);
+    }
+    if (hasBM) return Boolean(assignedDevices.BM?.is_online);
+    return Boolean(liveDoc?.is_online ?? true);
+  }, [isDual, activeTab, assignedDevices, hasBM, liveDoc]);
+
+  // Connection-level online flag
+  const isOnline = useMemo(() => {
+    return connectionDoc?.source === "live" && 
+           (connState.mode === "connected" || connState.mode === "polling");
+  }, [connectionDoc?.source, connState.mode]);
+
+  const formattedTime = useMemo(() => {
+    return lastUpdate 
+      ? new Date(lastUpdate).toUTCString().replace("GMT", "UTC") 
+      : "—";
+  }, [lastUpdate]);
+
+  const alertLevel = useMemo(() => {
+    return getAlertLevel(liveDoc);
+  }, [liveDoc]);
+
+  const activeDeviceId = useMemo(() => {
+    if (activeTab === "BM") {
+      return assignedDevices.BM?.device_id || liveDoc?.device_id || "";
+    }
+    return assignedDevices.sleep_monitor?.device_id || liveDoc?.device_id || "";
+  }, [activeTab, assignedDevices, liveDoc]);
+
+  const activeDeviceType = useMemo(() => {
+    if (isDual) return "Dual-Device";
+    if (hasBM) return "BM";
+    return liveDoc?.device_type || "";
+  }, [isDual, hasBM, liveDoc]);
+
+  // 10. Handlers (useCallback)
+  const handleTabChange = useCallback((tabKey) => {
+    setActiveTab(tabKey);
+  }, []);
+
+  // ── ONLY AFTER ALL HOOKS ARE DECLARED CAN EARLY RETURNS OCCUR ──
+
+  // Guard 1: No patient ID selected
+  if (!targetPatientId) {
+    return <NoPatientSelectedState />;
   }
 
-  // State A: No device assigned
+  // Guard 2: Device assigned, but connectionDoc shows no device assigned
   if (connectionDoc?.source === "empty" && connectionDoc?.no_device) {
     return (
       <div className="flex items-center justify-center min-h-[70vh] p-6">
@@ -176,14 +282,14 @@ export default function PatientMonitor() {
             Please assign a device in the Device Management console to start tracking live telemetry.
           </p>
           <div className="text-xs text-slate-400 font-mono bg-slate-50 dark:bg-slate-800/50 px-3 py-1.5 rounded">
-            Patient ID: {patientId}
+            Patient ID: {targetPatientId}
           </div>
         </div>
       </div>
     );
   }
 
-  // State B: Device assigned, but no live telemetry received yet (and no historical liveDoc)
+  // Guard 3: Device assigned but no telemetry received yet
   if (connectionDoc?.source === "empty" && !connectionDoc?.no_device && !liveDoc) {
     const isOffline = connState.mode === "offline" || connState.mode === "auth_failed";
     return (
@@ -204,7 +310,7 @@ export default function PatientMonitor() {
           
           <div className="flex flex-col items-center gap-3">
             <div className="text-xs text-slate-400 font-mono bg-slate-50 dark:bg-slate-800/50 px-3 py-1.5 rounded">
-              Patient ID: {patientId}
+              Patient ID: {targetPatientId}
             </div>
             {isOffline && (
               <Button size="sm" variant="outline" onClick={manualRetry} className="gap-2 mt-2">
@@ -217,7 +323,7 @@ export default function PatientMonitor() {
     );
   }
 
-  // Connecting / Loading / Connection Failed (if we don't have any connectionDoc yet)
+  // Guard 4: Waiting for initial connection details
   if (!connectionDoc) {
     const isOffline = connState.mode === "offline" || connState.mode === "auth_failed";
     return (
@@ -235,7 +341,7 @@ export default function PatientMonitor() {
 
           <p className="text-sm text-slate-500 dark:text-slate-400 mb-2">{connState.message}</p>
 
-          <p className="text-xs text-slate-400 mb-4">Patient ID: {patientId}</p>
+          <p className="text-xs text-slate-400 mb-4">Patient ID: {targetPatientId}</p>
 
           {isOffline && (
             <Button size="sm" variant="outline" onClick={manualRetry} className="gap-2">
@@ -247,7 +353,7 @@ export default function PatientMonitor() {
     );
   }
 
-  // If we have no liveDoc yet (but connectionDoc is not empty, which is a fallback gate)
+  // Guard 5: Waiting for live document initialization
   if (!liveDoc) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
@@ -256,34 +362,21 @@ export default function PatientMonitor() {
           <p className="text-slate-700 dark:text-slate-200 font-semibold text-lg mb-1">
             Initializing Live Dashboard…
           </p>
-          <p className="text-xs text-slate-400">Patient ID: {patientId}</p>
+          <p className="text-xs text-slate-400">Patient ID: {targetPatientId}</p>
         </div>
       </div>
     );
   }
 
-  // ─── Derive props from validated doc (with defensive nullish guards) ───
-  const alertLevel = getAlertLevel(liveDoc);
-
-  // Status flags - Must be connected/polling AND the current stream source must be live
-  const isOnline = connectionDoc?.source === "live" && 
-                   (connState.mode === "connected" || connState.mode === "polling");
-                   
-  const formattedTime = lastUpdate 
-    ? new Date(lastUpdate).toUTCString().replace("GMT", "UTC") 
-    : "—";
-
-  // ─── Render ────────────────────────────────────────────────────────────
   return (
     <div className="p-6 max-w-[1800px] mx-auto space-y-6">
-
       {/* ── Header ── */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <PageHeader
-          deviceId={liveDoc.device_id ?? ""}
+          deviceId={activeDeviceId}
           roomId={liveDoc.room_id ?? ""}
           siteId={liveDoc.site_id ?? ""}
-          deviceType={liveDoc.device_type ?? ""}
+          deviceType={activeDeviceType}
           alertLevel={alertLevel}
         />
         <ConnectionBadge
@@ -292,10 +385,10 @@ export default function PatientMonitor() {
         />
       </div>
 
-      {/* ── Status Badge & Telemetry Age Panel (Phase 4 Task 2) ── */}
+      {/* ── Status Badge Panel ── */}
       <div className="bg-white dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
         <div className="flex items-center gap-3">
-          {isOnline ? (
+          {isDeviceOnline ? (
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-xs font-semibold">
               <span className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -317,7 +410,7 @@ export default function PatientMonitor() {
         </div>
 
         <div className="text-xs text-slate-500 dark:text-slate-400 font-medium sm:text-right">
-          {isOnline ? (
+          {isDeviceOnline ? (
             <span>Last Vitals Received: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{formattedTime}</strong></span>
           ) : (
             <div className="flex flex-col gap-0.5 sm:items-end">
@@ -328,70 +421,126 @@ export default function PatientMonitor() {
         </div>
       </div>
 
-      {/* ── Vitals Grid (6 cards) with robust physical schema translation fallbacks ── */}
-      <VitalsGrid
-        hr={liveDoc.hr ?? null}
-        br={liveDoc.br ?? liveDoc.rr ?? null} // Translates both rr and br models safely
-        spo2={liveDoc.spo2 ?? liveDoc.bh ?? null} // Translates both bh and spo2 fields safely
-        bp={liveDoc.bp ?? liveDoc.bb ?? null} // Translates both bb and blood pressure safely
-        temp={liveDoc.temp ?? null}
-        sleeping={liveDoc.sleeping ?? false}
-        humanDetected={liveDoc.human_detected ?? false}
-        sleepQuality={liveDoc.sleep_quality ?? null}
-        heartbeatConfidence={liveDoc.heartbeat_confidence ?? null}
-        breathConfidence={liveDoc.breath_confidence ?? null}
-      />
+      {/* ── Tab Bar Rendering (Conditional) ── */}
+      {isDual && (
+        <div className="flex border-b border-slate-200 dark:border-slate-800 mb-6">
+          <button
+            className={`px-4 py-2 font-medium text-sm border-b-2 transition-colors ${
+              activeTab === "sleep_monitor"
+                ? "border-blue-500 text-blue-600 dark:border-blue-400 dark:text-blue-400"
+                : "border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-300"
+            }`}
+            onClick={() => handleTabChange("sleep_monitor")}
+          >
+            Non-Contact Sleep Monitor
+          </button>
+          <button
+            className={`px-4 py-2 font-medium text-sm border-b-2 transition-colors ${
+              activeTab === "BM"
+                ? "border-blue-500 text-blue-600 dark:border-blue-400 dark:text-blue-400"
+                : "border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-300"
+            }`}
+            onClick={() => handleTabChange("BM")}
+          >
+            Berry Wearable Monitor
+          </button>
+        </div>
+      )}
 
-      {/* ── Room Status & Alerts ── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <RoomStatusCard
-          lux={liveDoc.lux ?? null}
-          temp={liveDoc.temp ?? null}
-          distance={liveDoc.distance ?? null}
-          humanDetected={liveDoc.human_detected ?? false}
-          siteId={liveDoc.site_id ?? ""}
-          roomId={liveDoc.room_id ?? ""}
-        />
-        <AlertPanel alertLog={alertLog} />
-      </div>
-
-      {/* ── Charts ── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <HrChartPanel
-          hrHistory={hrHistory}
-          heartbeatConfidence={liveDoc.heartbeat_confidence ?? null}
-        />
-        <RrChartPanel
-          rrHistory={rrHistory}
-          breathConfidence={liveDoc.breath_confidence ?? null}
-        />
-      </div>
-
-      {/* ── Bottom Row ── */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <SleepCard
-          sleeping={liveDoc.sleeping ?? false}
-          sleepQuality={liveDoc.sleep_quality ?? null}
-          humanDetected={liveDoc.human_detected ?? false}
-          confidence={liveDoc.confidence ?? null}
-        />
-        <ActivityCard
-          humanDetected={liveDoc.human_detected ?? false}
-          distance={liveDoc.distance ?? null}
-          highLoad={liveDoc.high_load ?? false}
-          uptimeMs={liveDoc.uptime_ms ?? 0}
-        />
-        <DeviceCard
-          deviceId={liveDoc.device_id ?? ""}
-          firmware={liveDoc.firmware ?? liveDoc.fw ?? ""} // Aligns both fw and firmware versions cleanly
-          deviceType={liveDoc.device_type ?? ""}
-          bs={liveDoc.bs ?? 0}
-          bl={liveDoc.bl ?? 0}
-          highLoad={liveDoc.high_load ?? false}
-          status={liveDoc.status ?? ""}
-          schema={liveDoc.schema ?? ""}
-        />
-      </div>
+      {/* ── Tab View Isolation ── */}
+      {activeTab === "sleep_monitor" ? (
+        <>
+          <VitalsGrid
+            deviceType="sleep_monitor"
+            telemetry={activeTelemetry}
+            devices={liveDoc.devices}
+            hr={liveDoc.hr ?? null}
+            br={liveDoc.br ?? liveDoc.rr ?? null}
+            spo2={liveDoc.spo2 ?? null}
+            bp={liveDoc.bp ?? null}
+            temp={liveDoc.temp ?? null}
+            sleeping={liveDoc.sleeping ?? false}
+            humanDetected={liveDoc.human_detected ?? false}
+            sleepQuality={liveDoc.sleep_quality ?? null}
+            heartbeatConfidence={liveDoc.heartbeat_confidence ?? null}
+            breathConfidence={liveDoc.breath_confidence ?? null}
+            lux={liveDoc.lux ?? null}
+            distance={liveDoc.distance ?? null}
+          />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <RoomStatusCard
+              lux={liveDoc.lux ?? null}
+              temp={liveDoc.temp ?? null}
+              distance={liveDoc.distance ?? null}
+              humanDetected={liveDoc.human_detected ?? false}
+              siteId={liveDoc.site_id ?? ""}
+              roomId={liveDoc.room_id ?? ""}
+            />
+            <AlertPanel alertLog={alertLog} />
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <HrChartPanel
+              hrHistory={hrHistory}
+              heartbeatConfidence={liveDoc.heartbeat_confidence ?? null}
+            />
+            <RrChartPanel
+              rrHistory={rrHistory}
+              breathConfidence={liveDoc.breath_confidence ?? null}
+            />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <SleepCard
+              sleeping={liveDoc.sleeping ?? false}
+              sleepQuality={liveDoc.sleep_quality ?? null}
+              humanDetected={liveDoc.human_detected ?? false}
+              confidence={liveDoc.confidence ?? null}
+            />
+            <ActivityCard
+              humanDetected={liveDoc.human_detected ?? false}
+              distance={liveDoc.distance ?? null}
+              highLoad={liveDoc.high_load ?? false}
+              uptimeMs={liveDoc.uptime_ms ?? 0}
+            />
+            <DeviceCard
+              deviceId={liveDoc.devices?.sleep_monitor?.device_id || liveDoc.device_id || ""}
+              firmware={liveDoc.devices?.sleep_monitor?.firmware_version || liveDoc.firmware || ""}
+              deviceType="sleep_monitor"
+              bs={liveDoc.bs ?? 0}
+              bl={liveDoc.bl ?? 0}
+              highLoad={liveDoc.high_load ?? false}
+              status={liveDoc.status ?? ""}
+              schema={liveDoc.schema ?? ""}
+            />
+          </div>
+        </>
+      ) : (
+        <>
+          <VitalsGrid
+            deviceType="BM"
+            telemetry={activeTelemetry}
+            devices={liveDoc.devices}
+          />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <EcgWaveformPanel waveHistory={ecgWaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
+            <Spo2PlethChart waveHistory={spo2WaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
+          </div>
+          <div className="grid grid-cols-1 gap-6">
+            <AlertPanel alertLog={alertLog} />
+          </div>
+          <div className="grid grid-cols-1 gap-6">
+            <DeviceCard
+              deviceId={liveDoc.devices?.BM?.device_id || liveDoc.device_id || ""}
+              firmware={liveDoc.devices?.BM?.firmware_version || liveDoc.firmware || ""}
+              deviceType="BM"
+              bs={liveDoc.bs ?? 0}
+              bl={liveDoc.bl ?? 0}
+              highLoad={liveDoc.high_load ?? false}
+              status={liveDoc.status ?? ""}
+              schema={liveDoc.schema ?? ""}
+            />
+          </div>
+        </>
+      )}
 
       {/* ── Footer ── */}
       <FooterBar

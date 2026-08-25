@@ -14,30 +14,43 @@ from valkey.exceptions import TimeoutError
 from backend.db.mongo import db, telemetry_db
 from backend.db.valkey_client import valkey_manager
 from backend.core.connection_manager import event_bus
-from backend.services.telemetry_service import resolve_telemetry
+from backend.services.telemetry_service import resolve_telemetry, wrap_telemetry_frame
 
 logger = logging.getLogger(__name__)
 
 
 # OPTIMIZATION: Processes all device synchronizations concurrently using a Semaphore limits
 async def sync_single_device(device, semaphore: asyncio.Semaphore):
+    """Syncs a single device's last_seen timestamp concurrently using device-type collection routing."""
     async with semaphore:
         try:
-            # Check the latest timestamp from vitals collection inside vitals_monitoring
-            latest_vitals = await telemetry_db.vitals.find_one(
-                {"device_id": device["device_serial"]},
+            device_serial = device["device_serial"]
+            device_type = device.get("device_type", "sleep_monitor")
+
+            # Route query to correct collection based on device type
+            target_collection = telemetry_db["berry-vitals"] if device_type == "BM" else telemetry_db.vitals
+
+            latest_vitals = await target_collection.find_one(
+                {"device_id": device_serial},
                 sort=[("ts", -1)],
-                projection={"_id": 0, "iso": 1}
+                projection={"_id": 0, "iso_timestamp": 1, "epoch": 1, "ts": 1}
             )
+
             if latest_vitals:
                 now_iso = datetime.now(timezone.utc).isoformat()
-                iso_val = latest_vitals.get("iso") or now_iso
+                if latest_vitals.get("iso_timestamp"):
+                    iso_val = latest_vitals["iso_timestamp"]
+                elif latest_vitals.get("epoch") or latest_vitals.get("ts"):
+                    ep = latest_vitals.get("epoch") or latest_vitals.get("ts")
+                    if ep > 1e11:  # Convert milliseconds to seconds
+                        ep = ep / 1000
+                    iso_val = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                else:
+                    iso_val = now_iso
+
                 await db.devices.update_one(
-                    {"device_serial": device["device_serial"]},
-                    {"$set": {
-                        "last_seen": iso_val,
-                        "updated_at": now_iso
-                    }}
+                    {"device_serial": device_serial},
+                    {"$set": {"last_seen": iso_val, "updated_at": now_iso}}
                 )
         except Exception as e:
             logger.error(f"sync_single_device error for {device.get('device_serial')}: {e}")
@@ -143,11 +156,19 @@ async def valkey_telemetry_subscriber():
                             
                         # ─── OPTIMIZATION: DYNAMIC RAM CACHE FOR DASHBOARD/CHART HYDRATION ───
                         # Instantly stores flat parsed telemetry representation inside Valkey RAM
-                        event_type = payload.get("schema") or payload.get("event_type") or "vitals"
-                        if valkey_manager.client:
+                        raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
+                        
+                        # Force cache event type to berry-vitals if payload comes from BM device
+                        if payload.get("device_type") == "BM" or raw_event_type == "berry-vitals":
+                            event_type = "berry-vitals"
+                        else:
+                            event_type = raw_event_type
+                            
+                        if device_serial and valkey_manager.client:
+                            cache_key = f"telemetry:{event_type}:{device_serial}"
                             try:
                                 await valkey_manager.client.setex(
-                                    f"telemetry:{event_type}:{device_serial}", 
+                                    cache_key, 
                                     3600, # Cache TTL ensures history endpoints fetch real status dynamically
                                     json.dumps(payload)
                                 )
@@ -192,7 +213,7 @@ async def valkey_telemetry_subscriber():
                             resolved_payload = await resolve_telemetry(patient_id)
                             
                             # Publish the fully integrated UI-ready document instead of the raw MQTT tuple
-                            await event_bus.publish(patient_id, resolved_payload)
+                            await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved_payload))
                     except Exception as e:
                         logger.error(f"Error processing Valkey message payload: {e}")
                         

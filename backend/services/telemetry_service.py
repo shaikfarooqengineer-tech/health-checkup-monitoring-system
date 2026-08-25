@@ -43,31 +43,81 @@ async def invalidate_device_cache(device_serial: str):
 
 async def resolve_telemetry(patient_id: str) -> dict:
     """
-    Queries Valkey memory cache for real-time vitals, sleep, and alerts.
-    Falls back to concurrent MongoDB queries if the cache expires.
-    Injects precise online/offline status dynamically without database polling.
+    Resolves telemetry across all devices assigned to a patient.
+    Preserves top-level flat fields for legacy sleep_monitor devices (zero frontend regression)
+    and introduces an additive 'devices' dictionary mapping device_type to state.
     """
     if db is None or telemetry_db is None:
-        return {
-            "source": "empty", 
-            "no_device": True, 
-            "device_type": "sleep_monitor",
-            "reason": "Database unavailable"
-        }
-
-    device = await db.devices.find_one(
-        {"assigned_patient_id": patient_id},
-        {"_id": 0}
-    )
-    if not device:
         return {
             "source": "empty",
             "no_device": True,
             "device_type": "sleep_monitor",
-            "reason": "No device assigned to this patient"
+            "reason": "Database unavailable",
         }
 
-    device_serial = device["device_serial"]
+    devices = await db.devices.find(
+        {"assigned_patient_id": patient_id}, {"_id": 0}
+    ).to_list(10)
+
+    if not devices:
+        return {
+            "source": "empty",
+            "no_device": True,
+            "device_type": "sleep_monitor",
+            "reason": "No device assigned to this patient",
+        }
+
+    resolved_by_type = {}
+    for device in devices:
+        dtype = device.get("device_type") or "sleep_monitor"
+        if dtype == "BM":
+            resolved_by_type["BM"] = await _resolve_berry_device(device)
+        else:
+            resolved_by_type[dtype] = await _resolve_sleep_monitor_device(device)
+
+    sleep_monitor_resolved = resolved_by_type.get("sleep_monitor")
+
+    # Additive Contract: flat keys mirror exact legacy behavior sourced from sleep_monitor
+    if sleep_monitor_resolved:
+        flat = dict(sleep_monitor_resolved)
+    else:
+        # Dynamic fallback: derives is_online across assigned devices for BM-only patients
+        any_online = any(d.get("is_online", False) for d in resolved_by_type.values())
+        flat = {
+            "source": "empty",
+            "no_device": False,
+            "reason": "No sleep_monitor telemetry received yet",
+            "is_online": any_online,
+        }
+
+    flat["devices"] = resolved_by_type
+    flat["no_device"] = False
+    return flat
+
+
+def _extract_epoch(doc: dict) -> int:
+    """Shared epoch extraction — handles raw int/float epoch, $numberLong-wrapped
+    ts, and ms-vs-seconds detection."""
+    if not doc:
+        return 0
+    epoch = doc.get("epoch")
+    if epoch is None:
+        ts_val = doc.get("ts")
+        if isinstance(ts_val, dict) and "$numberLong" in ts_val:
+            epoch = int(ts_val["$numberLong"])
+        elif isinstance(ts_val, (int, float)):
+            epoch = int(ts_val)
+        else:
+            epoch = 0
+
+    if epoch > 1e11:  # Convert milliseconds to seconds
+        epoch = int(epoch / 1000)
+    return int(epoch)
+
+
+async def _resolve_sleep_monitor_device(device: dict) -> dict:
+    """Helper encapsulating 3-key Valkey merge (vitals, sleep, alerts) with Mongo fallback."""
+    serial = device["device_serial"]
     device_type = device.get("device_type") or "sleep_monitor"
 
     vitals_doc, sleep_doc, alerts_doc = None, None, None
@@ -76,22 +126,22 @@ async def resolve_telemetry(patient_id: str) -> dict:
     if valkey_manager.client:
         try:
             keys = [
-                f"telemetry:vitals:{device_serial}",
-                f"telemetry:sleep:{device_serial}",
-                f"telemetry:alerts:{device_serial}"
+                f"telemetry:vitals:{serial}",
+                f"telemetry:sleep:{serial}",
+                f"telemetry:alerts:{serial}"
             ]
             cached_vals = await valkey_manager.client.mget(keys)
             if cached_vals[0]: vitals_doc = json.loads(cached_vals[0])
             if cached_vals[1]: sleep_doc = json.loads(cached_vals[1])
             if cached_vals[2]: alerts_doc = json.loads(cached_vals[2])
         except Exception as e:
-            logger.warning(f"Valkey cache read failed for {device_serial}: {e}")
+            logger.warning(f"Valkey cache read failed for {serial}: {e}")
 
     # 2. OPTIMIZATION: Run concurrent MongoDB Fallback Queries if Cache is completely empty
     if not vitals_doc and not sleep_doc and not alerts_doc:
-        vitals_task = telemetry_db.vitals.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
-        sleep_task = telemetry_db.sleep.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
-        alerts_task = telemetry_db.alerts.find_one({"device_id": device_serial}, sort=[("ts", -1)], projection={"_id": 0})
+        vitals_task = telemetry_db.vitals.find_one({"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0})
+        sleep_task = telemetry_db.sleep.find_one({"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0})
+        alerts_task = telemetry_db.alerts.find_one({"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0})
 
         vitals_doc, sleep_doc, alerts_doc = await asyncio.gather(vitals_task, sleep_task, alerts_task)
 
@@ -101,43 +151,25 @@ async def resolve_telemetry(patient_id: str) -> dict:
     # concurrently here to ensure extraction logic and chart history remain 100% flat.
     # ──────────────────────────────────────────────────────────────────────────
     if vitals_doc and "payload" in vitals_doc:
-        vitals_doc = {**vitals_doc["payload"], "event_type": vitals_doc.get("event_type"), "device_id": vitals_doc.get("device_id") or device_serial}
+        vitals_doc = {**vitals_doc["payload"], "event_type": vitals_doc.get("event_type"), "device_id": vitals_doc.get("device_id") or serial}
     if sleep_doc and "payload" in sleep_doc:
-        sleep_doc = {**sleep_doc["payload"], "event_type": sleep_doc.get("event_type"), "device_id": sleep_doc.get("device_id") or device_serial}
+        sleep_doc = {**sleep_doc["payload"], "event_type": sleep_doc.get("event_type"), "device_id": sleep_doc.get("device_id") or serial}
     if alerts_doc and "payload" in alerts_doc:
-        alerts_doc = {**alerts_doc["payload"], "event_type": alerts_doc.get("event_type"), "device_id": alerts_doc.get("device_id") or device_serial}
+        alerts_doc = {**alerts_doc["payload"], "event_type": alerts_doc.get("event_type"), "device_id": alerts_doc.get("device_id") or serial}
 
     # Trigger safe early return overlay if no telemetry frames exist across any collection
     if not vitals_doc and not sleep_doc and not alerts_doc:
         return {
-            "source": "empty",
-            "no_device": False,
-            "device_serial": device_serial,
+            "device_id": serial,
             "device_type": device_type,
+            "source": "empty",
+            "is_online": False,
             "reason": "Device assigned but no telemetry received yet",
-            "is_online": False
         }
 
-    # Extract clean epochs from MongoDB Int64 / $numberLong representations (millis vs seconds)
-    def extract_epoch(doc: dict) -> int:
-        if not doc:
-            return 0
-        epoch_val = doc.get("epoch")
-        if epoch_val and isinstance(epoch_val, (int, float)):
-            return int(epoch_val // 1000) if epoch_val > 9999999999 else int(epoch_val)
-            
-        ts_val = doc.get("ts")
-        if ts_val:
-            if isinstance(ts_val, dict) and "$numberLong" in ts_val:
-                val = int(ts_val["$numberLong"])
-                return val // 1000 if val > 9999999999 else val
-            elif isinstance(ts_val, (int, float)):
-                return int(ts_val // 1000) if ts_val > 9999999999 else int(ts_val)
-        return 0
-
-    vitals_epoch = extract_epoch(vitals_doc)
-    sleep_epoch = extract_epoch(sleep_doc)
-    alerts_epoch = extract_epoch(alerts_doc)
+    vitals_epoch = _extract_epoch(vitals_doc)
+    sleep_epoch = _extract_epoch(sleep_doc)
+    alerts_epoch = _extract_epoch(alerts_doc)
 
     # Establish the most recent active epoch
     max_epoch = max(vitals_epoch, sleep_epoch, alerts_epoch)
@@ -152,7 +184,7 @@ async def resolve_telemetry(patient_id: str) -> dict:
 
     # Map fields safely into the frontend contract dictionary
     merged = {
-        "device_id": device_serial,
+        "device_id": serial,
         "device_type": device_type,  
         "epoch": max_epoch,
         "iso_timestamp": iso_timestamp,
@@ -236,9 +268,48 @@ async def resolve_telemetry(patient_id: str) -> dict:
     if "sleep_quality" not in merged and "sq" in merged:
         merged["sleep_quality"] = merged["sq"]
     merged["source"] = "live"
-    merged["no_device"] = False
 
     return merged
+
+
+async def _resolve_berry_device(device: dict) -> dict:
+    """Helper resolving single-schema Berry telemetry from Valkey or berry-vitals Mongo collection."""
+    serial = device["device_serial"]
+    doc = None
+    if valkey_manager.client:
+        try:
+            cached = await valkey_manager.client.get(f"telemetry:berry-vitals:{serial}")
+            if cached:
+                doc = json.loads(cached)
+        except Exception as e:
+            logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
+
+    if not doc:
+        doc = await telemetry_db.["berry_vitals"].find_one(
+            {"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0}
+        )
+
+    if not doc:
+        return {
+            "device_id": serial,
+            "device_type": "BM",
+            "source": "empty",
+            "is_online": False,
+            "reason": "No telemetry received yet",
+        }
+
+    doc.pop("_id", None)  # Defensive cleanup of MongoDB ObjectIds
+    epoch = _extract_epoch(doc)
+    current_epoch = int(datetime.now(timezone.utc).timestamp())
+    is_online = (current_epoch - epoch) < 60 if epoch > 0 else False
+
+    return {
+        **doc,
+        "device_id": serial,
+        "device_type": "BM",
+        "is_online": is_online,
+        "source": "live",
+    }
 
 
 def validate_device_available(device_doc: dict):
@@ -250,18 +321,29 @@ def validate_device_available(device_doc: dict):
         )
 
 
-async def validate_patient_has_no_device(patient_id: str):
-    """Raises 409 if the patient already has an active device."""
+async def validate_patient_has_no_device(patient_id: str, device_type: str):
+    """
+    Raises 409 Conflict ONLY if the patient already has an assigned device of
+    the SAME device_type. Allows co-existence of 'sleep_monitor' and 'BM'.
+    Handles legacy devices without explicit device_type in MongoDB.
+    """
     if db is None:
         return
+
+    query = {"assigned_patient_id": patient_id}
+    if device_type == "sleep_monitor":
+        query["$or"] = [{"device_type": "sleep_monitor"}, {"device_type": {"$exists": False}}]
+    else:
+        query["device_type"] = device_type
+
     existing = await db.devices.find_one(
-        {"assigned_patient_id": patient_id},
-        {"_id": 0, "device_serial": 1}
+        query,
+        {"_id": 0, "device_serial": 1, "device_type": 1}
     )
     if existing:
         raise HTTPException(
             status_code=409,
-            detail=f"Patient already has an active device: {existing['device_serial']}"
+            detail=f"Patient already has an assigned device of type '{device_type}': {existing['device_serial']}"
         )
 
 
@@ -310,4 +392,22 @@ def normalize_telemetry_point(doc: dict) -> dict:
         "heartbeat_confidence": doc.get("heartbeat_confidence") or 0,
         "breath_confidence": doc.get("breath_confidence") or 0,
         "sleep_quality": doc.get("sleep_quality") or 0
+    }
+
+
+def wrap_telemetry_frame(patient_id: str, resolved: dict) -> dict:
+    """
+    Wraps a resolve_telemetry() result in the standard WebSocket telemetry envelope.
+    Used by both ingestion paths (direct HTTP and Valkey pub/sub) and the WS route's 
+    initial snapshot, so every frame a client receives shares an identical envelope shape.
+
+    IMPORTANT: Wrapper fields (type, patient_id, timestamp) are spread LAST, 
+    intentionally overriding any same-named keys that leaked into `resolved` 
+    from raw hardware payloads (e.g. patient_id: null).
+    """
+    return {
+        **resolved,
+        "type": "telemetry_update",
+        "patient_id": patient_id,
+        "timestamp": resolved.get("iso_timestamp") or datetime.now(timezone.utc).isoformat(),
     }

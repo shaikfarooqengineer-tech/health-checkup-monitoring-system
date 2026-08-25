@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Request, Depends, HTTPException
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 
 from backend.models import (
@@ -17,7 +18,8 @@ from backend.db.mongo import db
 from backend.core.security import RoleChecker, get_current_user, log_activity
 from backend.services.telemetry_service import (
     invalidate_device_cache, validate_device_available,
-    validate_hospital_match, can_assign_devices_check
+    validate_hospital_match, can_assign_devices_check,
+    validate_patient_has_no_device,
 )
 
 router = APIRouter(tags=["devices"])
@@ -196,8 +198,10 @@ async def assign_patient(device_id: str, body: DeviceAssignToPatient, request: R
         if patient.get("hospital_id") != current_user.hospital_id:
             raise HTTPException(status_code=403, detail="Patient is in a different hospital")
 
-    now = datetime.now(timezone.utc)
-    now_iso = now.isoformat()
+    device_type = device.get("device_type", "sleep_monitor")
+    await validate_patient_has_no_device(body.patient_id, device_type)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     try:
         updated = await db.devices.find_one_and_update(
@@ -207,33 +211,27 @@ async def assign_patient(device_id: str, body: DeviceAssignToPatient, request: R
                 "status": "assigned_to_patient",
                 "updated_at": now_iso
             }},
-            return_document=True,
+            return_document=ReturnDocument.AFTER,
             projection={"_id": 0}
         )
     except MongoDuplicateKeyError:
+        # Race-condition backstop if two requests pass validation simultaneously
         raise HTTPException(
             status_code=409,
-            detail="Patient already has an active device assigned"
+            detail=f"Patient already has an active device of type '{device_type}' assigned"
         )
 
     if updated is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Device was just assigned by another request"
-        )
+        raise HTTPException(status_code=409, detail="Device was just assigned by another request")
 
+    await invalidate_device_cache(device["device_serial"])
     await log_activity(
         current_user.user_id, current_user.name,
         "assigned", "device", device["device_serial"],
-        f"Assigned device {device['device_serial']} to patient {body.patient_id}"
+        f"Assigned {device_type} device {device['device_serial']} to patient {body.patient_id}"
     )
 
-    await invalidate_device_cache(device["device_serial"])
-
-    if isinstance(updated.get("created_at"), str):
-        updated["created_at"] = datetime.fromisoformat(updated["created_at"])
-    updated["updated_at"] = now
-    return Device(**updated)
+    return {"message": "Device assigned to patient successfully", "device": updated}
 
 
 @router.patch("/devices/{device_id}/unassign")
@@ -321,27 +319,35 @@ async def get_patient_device(
     request: Request,
     patient_id: Optional[str] = None
 ):
-    """Get the device assigned to a patient. Any authenticated user."""
+    """
+    Get device(s) assigned to a patient. Any authenticated user.
+    Returns 'devices' (all assigned) and 'device' (backward-compatible
+    primary — prefers sleep_monitor for existing single-device callers).
+    """
     if db is None:
-        return {"device": None}
+        return {"device": None, "devices": []}
 
     current_user = await get_current_user(request)
-
     target_patient_id = (
         current_user.user_id if current_user.role == UserRole.PATIENT
         else (patient_id or current_user.user_id)
     )
 
-    device = await db.devices.find_one(
-        {"assigned_patient_id": target_patient_id},
-        {"_id": 0}
-    )
+    cursor = db.devices.find({"assigned_patient_id": target_patient_id}, {"_id": 0})
+    assigned_devices = await cursor.to_list(length=10)
 
-    if not device:
-        return {"device": None}
+    for d in assigned_devices:
+        if not d.get("device_type"):
+            d["device_type"] = "sleep_monitor"
+        if isinstance(d.get("created_at"), str):
+            d["created_at"] = datetime.fromisoformat(d["created_at"])
+        if isinstance(d.get("updated_at"), str):
+            d["updated_at"] = datetime.fromisoformat(d["updated_at"])
 
-    if isinstance(device.get("created_at"), str):
-        device["created_at"] = datetime.fromisoformat(device["created_at"])
-    if isinstance(device.get("updated_at"), str):
-        device["updated_at"] = datetime.fromisoformat(device["updated_at"])
-    return {"device": Device(**device).model_dump()}
+    devices_out = [Device(**d).model_dump(mode="json") for d in assigned_devices]
+
+    primary = next((d for d in devices_out if d["device_type"] == "sleep_monitor"), None)
+    if primary is None and devices_out:
+        primary = devices_out[0]
+
+    return {"device": primary, "devices": devices_out}

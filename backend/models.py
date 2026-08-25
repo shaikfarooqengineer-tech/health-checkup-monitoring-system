@@ -7,7 +7,7 @@ import uuid
 from enum import Enum
 from datetime import datetime
 from typing import List, Optional, Dict
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
 # ─── User Role Models ────────────────────────────────────────────────────────
@@ -217,10 +217,26 @@ class PasswordResetConfirm(BaseModel):
 
 # ─── Device Models ───────────────────────────────────────────────────────────
 
+class DeviceType(str, Enum):
+    SLEEP_MONITOR = "sleep_monitor"
+    BERRY = "BM"
+
+
 class DeviceCreate(BaseModel):
     device_serial: str
-    device_type: str = "sleep_monitor"
+    device_type: str = Field(
+        default="sleep_monitor",
+        description="Device type identifier ('sleep_monitor' or 'BM')"
+    )
     firmware_version: Optional[str] = None
+
+    @field_validator("device_type")
+    @classmethod
+    def validate_device_type(cls, v: str) -> str:
+        allowed = [dt.value for dt in DeviceType]
+        if v not in allowed:
+            raise ValueError(f"Invalid device_type '{v}'. Must be one of {allowed}")
+        return v
 
 
 class DeviceAssign(BaseModel):
@@ -324,6 +340,56 @@ class KnowledgeArticleCreate(BaseModel):
     content: str
     category: str
     tags: List[str] = []
+
+
+class BerryTelemetryPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    event_id: str
+    device_type: str = "BM"
+    device_id: str
+    firmware: Optional[float] = None
+    client_id: Optional[str] = None
+    status: Optional[str] = None
+    uptime_ms: Optional[int] = None
+    ts: int
+    epoch: int
+    iso_timestamp: str
+    event_type: str = "vitals"
+    timestamp: str
+    patient_id: Optional[str] = None
+
+    hr: Optional[float] = None
+    rr: Optional[float] = None
+    sys: Optional[int] = None
+    dia: Optional[int] = None
+    mean_bp: Optional[int] = None
+    cuff_pressure: Optional[int] = 0
+    spo2: Optional[float] = None
+    temp: Optional[float] = None
+    height_cm: Optional[float] = None
+    weight_kg: Optional[float] = None
+
+    ecg_status: Optional[int] = 0
+    spo2_status: Optional[int] = 0
+    temp_status: Optional[int] = 0
+    nibp_status: Optional[int] = 0
+
+    news2_score: Optional[int] = None
+    news2_band: Optional[str] = None
+    cardiac_risk_label: Optional[str] = None
+    cardiac_risk_probability: Optional[float] = None
+    fusion_condition: Optional[str] = None
+    final_risk_level: Optional[str] = None
+    final_explanation: Optional[str] = None
+
+    ecg_wave_batch: List[int] = Field(default_factory=list)
+    spo2_wave_batch: List[int] = Field(default_factory=list)
+
+    schema_name: str = Field(default="telemetry", alias="schema")
+    site_id: Optional[str] = None
+    room_id: Optional[str] = None
+    bb: Optional[float] = None
 
 
 class IngestionPayload(BaseModel):
