@@ -39,7 +39,7 @@ This system provides a live dashboard for monitoring patient vitals (heart rate,
 4. Create a `.env` file (see [Environment Variables](#environment-variables-setup)).
 5. Start the server:
    ```bash
-   python -m uvicorn server:app --host 0.0.0.0 --port 8000
+   python -m uvicorn backend.server:app --host 0.0.0.0 --port 8000
    ```
 
 ### 2. Frontend Setup
@@ -49,11 +49,11 @@ This system provides a live dashboard for monitoring patient vitals (heart rate,
    ```
 2. Install dependencies:
    ```bash
-   yarn install
+   npm install
    ```
 3. Start the development server:
    ```bash
-   yarn start
+   npm run start
    ```
 4. Access the dashboard at `http://localhost:3000`.
 
@@ -62,7 +62,22 @@ Create a `.env` file in the `backend` directory with the following variables:
 ```env
 MONGO_URL=mongodb://localhost:27017
 DB_NAME=health_monitoring
-CORS_ORIGINS=http://localhost:3000
+
+TELEMETRY_DB_NAME=vitals_monitoring
+
+CORS_ORIGINS=http://localhost:3000, http://localhost:5173
+
+# Local server port (used by uvicorn; ignored by Vercel)
+PORT=8000
+SECURE_COOKIES=false
+
+
+#Valkey Host and Connection Parameters
+VALKEY_HOST=localhost
+VALKEY_PORT=6379
+VALKEY_CHANNEL=hospital.telemetry.events
+VALKEY_PASSWORD=25fac5c6f53ce29324bf08855d335a61c204754436a4511843785987d6bc6279
+
 ```
 
 ## Running Tests
