@@ -96,10 +96,48 @@ async def create_indexes():
             await telemetry_db.sleep.create_index([("device_id", 1), ("ts", -1)])
             await telemetry_db.alerts.create_index([("device_id", 1), ("ts", -1)])
             
-              # ── NEW: Dedicated Berry Wearable Sensor Indexes ────────────────
+            # ── Berry Wearable: Vitals Indexes (1 Hz, waveforms stripped) ───────
+            # Flat indexes (work with ingestion layer's top-level device_id injection)
             await telemetry_db["berry-vitals"].create_index([("device_id", 1), ("epoch", -1)])
             await telemetry_db["berry-vitals"].create_index([("device_id", 1), ("ts", -1)])
             await telemetry_db["berry-vitals"].create_index([("iso_timestamp", -1)])
+            # Nested v2.0.0 path index (for direct nested-field queries)
+            await telemetry_db["berry-vitals"].create_index(
+                [("device.device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_vitals_nested_device_epoch"
+            )
+
+            # ── Berry Wearable: Clinical Analytics Indexes (Event-driven) ───────
+            # Flat device_id (injected by ingestion layer) + nested epoch
+            await telemetry_db["berry-analytics"].create_index(
+                [("device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_analytics_device_epoch"
+            )
+            # Nested v2.0.0 path index
+            await telemetry_db["berry-analytics"].create_index(
+                [("device.device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_analytics_nested_device_epoch"
+            )
+            await telemetry_db["berry-analytics"].create_index(
+                [("clinical.news2.total_score", -1)],
+                name="berry_analytics_news2_score"
+            )
+
+            # ── Berry Wearable: Waveform Indexes (High-frequency, 24h TTL) ──────
+            # Query index for waveform retrieval
+            await telemetry_db["berry-waveforms"].create_index(
+                [("device_id", 1), ("epoch", -1)],
+                name="berry_waveforms_device_epoch"
+            )
+            # CRITICAL: TTL index for automatic 24-hour pruning.
+            # MongoDB TTL requires a BSON Date field. The ingestion layer MUST inject
+            # `_ttl_at` as a native Python datetime object (not an ISO string).
+            # Example in telemetry.py: data.payload["_ttl_at"] = datetime.now(timezone.utc)
+            await telemetry_db["berry-waveforms"].create_index(
+                [("_ttl_at", 1)],
+                expireAfterSeconds=86400,  # 24 hours
+                name="berry_waveforms_ttl"
+            )
             
         logger.info("MongoDB indexes created")
     except Exception as e:

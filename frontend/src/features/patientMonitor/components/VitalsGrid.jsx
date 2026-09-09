@@ -82,13 +82,24 @@ const VitalsGrid = React.memo(function VitalsGrid({
   const sleepQualityText = isNumericSleepQuality ? `Quality: ${(Number(resolvedSleepQuality) * 100).toFixed(0)}%` : "Quality: —";
   const sleepStageText = `${telemetry?.sg ? `Stage: ${telemetry.sg}` : sleepQualityText}${distanceText}`;
 
-  // NEWS2 / Cardiac Risk
-  const resolvedNews2Score = telemetry?.news2_score !== undefined ? telemetry.news2_score : (telemetry?.news2?.score);
-  const resolvedNews2Band = telemetry?.news2_band !== undefined ? telemetry.news2_band : (telemetry?.news2?.band);
-  
-  const riskProb = telemetry?.cardiac_risk_probability !== undefined ? telemetry.cardiac_risk_probability : (telemetry?.cardiac_risk?.probability);
+  // NEWS2 / Cardiac Risk (Updated for v2.0.0 nested schema)
+  const resolvedNews2Score = telemetry?.news2_score !== undefined 
+    ? telemetry.news2_score 
+    : (telemetry?.clinical?.news2?.total_score ?? telemetry?.news2?.total_score);
+
+  const resolvedNews2Band = telemetry?.news2_band !== undefined 
+    ? telemetry.news2_band 
+    : (telemetry?.clinical?.news2?.band ?? telemetry?.news2?.band);
+
+  // CRITICAL: Guard to prevent false "Normal" badges when data is missing
+  const hasNews2Data = resolvedNews2Score !== undefined && resolvedNews2Score !== null;
+
+  const riskProb = telemetry?.cardiac_risk_probability !== undefined 
+    ? telemetry.cardiac_risk_probability 
+    : (telemetry?.clinical?.hrv?.confidence ?? telemetry?.cardiac_risk?.probability);
+
   const isNumericRiskProb = riskProb != null && typeof riskProb !== "boolean" && !isNaN(Number(riskProb));
-  const rhythmText = `Rhythm: ${telemetry?.cardiac_risk_label || "Normal Rhythm"}${isNumericRiskProb ? ` (${(Number(riskProb) * 100).toFixed(0)}%)` : ""}`;
+  const rhythmText = `Rhythm: ${telemetry?.clinical?.hrv?.label || telemetry?.cardiac_risk_label || "Normal Rhythm"}${isNumericRiskProb ? ` (${(Number(riskProb) * 100).toFixed(0)}%)` : ""}`;
 
 
   // Status badge derivations
@@ -222,18 +233,23 @@ const VitalsGrid = React.memo(function VitalsGrid({
           {/* 6. NEWS2 Score Card */}
           <VitalCard
             label={renderLabel("NEWS2 Score", "BM")}
-            value={resolvedNews2Score ?? "—"}
+            value={hasNews2Data ? resolvedNews2Score : "—"}
             unit=""
-            subLabel={rhythmText}
+            subLabel={hasNews2Data ? rhythmText : "Awaiting clinical data..."}
             icon={Gauge}
             iconColorClass="icon-sleep"
-            badgeText={resolvedNews2Band ? `${resolvedNews2Band} Risk` : "Normal"}
+            badgeText={
+              !hasNews2Data ? "Awaiting Data" :
+              resolvedNews2Band ? `${resolvedNews2Band} Risk` : "Normal"
+            }
             badgeColor={
-              resolvedNews2Band === "High"
-                ? "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/20 dark:text-rose-400"
-                : resolvedNews2Band === "Medium" || resolvedNews2Band === "Med"
-                  ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/20 dark:text-amber-400"
-                  : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/20 dark:text-emerald-400"
+              !hasNews2Data 
+                ? "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700"
+                : resolvedNews2Band === "High"
+                  ? "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/20 dark:text-rose-400 dark:border-rose-900/50"
+                  : resolvedNews2Band === "Medium" || resolvedNews2Band === "Med"
+                    ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/20 dark:text-amber-400 dark:border-amber-900/50"
+                    : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/20 dark:text-emerald-400 dark:border-emerald-900/50"
             }
           />
         </>

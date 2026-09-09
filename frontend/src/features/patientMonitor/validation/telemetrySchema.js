@@ -12,36 +12,77 @@ import { z } from "zod";
  * Schema relaxed on event_id, device_type, and device_id to safely support
  * offline fallback/empty packets without discarding validation runs.
  */
+// ─── NEW: v2.0.0 Nested Sub-Schemas ───────────────────────────────────────
+const WaveformChannelSchema = z.object({
+  sample_rate_hz: z.number().optional(),
+  samples: z.array(z.union([z.number(), z.string()])).optional(), // Handles ADC ints or stringified numbers
+  sample_count: z.number().optional(),
+  sequence_start: z.number().optional(),
+  sequence_end: z.number().optional(),
+  gaps: z.array(z.any()).optional(),
+  batch_timestamp_ms: z.number().optional(),
+  freeze_threshold_ms: z.number().optional(),
+  gain: z.number().optional(),
+  units: z.string().optional(),
+  adc_resolution_bits: z.number().optional(),
+  lead_off: z.boolean().optional(),
+  probe_off: z.boolean().optional(),
+}).passthrough();
+
+const VitalsMetricsSchema = z.object({
+  hr: z.number().nullable().optional(),
+  rr: z.number().nullable().optional(),
+  spo2: z.number().nullable().optional(),
+  pulse_rate: z.number().nullable().optional(),
+  temp: z.number().nullable().optional(),
+  sys: z.number().nullable().optional(),
+  dia: z.number().nullable().optional(),
+  mean_bp: z.number().nullable().optional(),
+  cuff_pressure: z.number().nullable().optional(),
+}).passthrough();
+
+const ClinicalNews2Schema = z.object({
+  valid: z.boolean().optional(),
+  total_score: z.number().nullable().optional(),
+  band: z.string().nullable().optional(),
+  breakdown: z.any().optional(),
+}).passthrough();
+
+const ClinicalFusionSchema = z.object({
+  final_condition: z.string().nullable().optional(),
+  final_risk_level: z.string().nullable().optional(),
+  final_explanation: z.string().nullable().optional(),
+}).passthrough();
+
+const ClinicalDataSchema = z.object({
+  news2: ClinicalNews2Schema.optional(),
+  hrv: z.any().optional(), // Expand if strict typing is needed
+  fusion: ClinicalFusionSchema.optional(),
+  recovery_index: z.any().optional(),
+  hr_status: z.any().optional(),
+}).passthrough();
+
+// ─── UPDATED: BerryDeviceSchema (CLEAN BREAK ENFORCED) ────────────────────
 const BerryDeviceSchema = z.object({
   device_id: z.string().optional(),
   device_type: z.literal("BM").optional(),
   is_online: z.boolean().optional(),
   source: z.string().optional(),
-  iso_timestamp: z.string().optional(),
-  epoch: z.number().optional(),
-  ts: z.number().optional(),
-
-  // Physiological vitals
-  hr: z.number().nullable().optional(),
-  rr: z.number().nullable().optional(),
-  sys: z.number().nullable().optional(),
-  dia: z.number().nullable().optional(),
-  mean_bp: z.number().nullable().optional(),
-  cuff_pressure: z.number().nullable().optional(),
-  spo2: z.number().nullable().optional(),
-  temp: z.number().nullable().optional(),
-
-  // Clinical / AI risk scores
-  news2_score: z.number().nullable().optional(),
-  news2_band: z.string().nullable().optional(),
-  cardiac_risk_label: z.string().nullable().optional(),
-  cardiac_risk_probability: z.number().nullable().optional(),
-  final_risk_level: z.string().nullable().optional(),
-  final_explanation: z.string().nullable().optional(),
-
-  // Wave batches
-  ecg_wave_batch: z.array(z.number()).optional(),
-  spo2_wave_batch: z.array(z.number()).optional(),
+  epoch: z.number().optional(), // Kept for internal epoch-guard math
+  
+  // STRICT NESTED V2.0.0 SUB-TREES
+  device: z.any().optional(),
+  patient: z.any().optional(),
+  timestamps: z.any().optional(),
+  signal_quality: z.any().optional(),
+  vitals: VitalsMetricsSchema.optional(),
+  waveforms: z.object({
+    ecg: WaveformChannelSchema.optional(),
+    spo2: WaveformChannelSchema.optional(),
+  }).optional(),
+  clinical: ClinicalDataSchema.optional(),
+  triggers_alarms: z.any().optional(),
+  metadata: z.any().optional(),
 }).passthrough();
 
 const SleepMonitorDeviceSchema = z.object({

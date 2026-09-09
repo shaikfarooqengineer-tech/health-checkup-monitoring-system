@@ -48,8 +48,7 @@ export function useTelemetryProcessor() {
   const [connectionDoc, setConnectionDoc]   = useState(null);
   const [hrHistory, setHrHistory]           = useState([]);
   const [rrHistory, setRrHistory]           = useState([]);
-  const [ecgWaveHistory, setEcgWaveHistory]   = useState([]);
-  const [spo2WaveHistory, setSpo2WaveHistory] = useState([]);
+
   const [alertLog, setAlertLog]             = useState([]);
   const [lastUpdate, setLastUpdate]         = useState(null);
 
@@ -138,7 +137,12 @@ export function useTelemetryProcessor() {
 
     // ── Chart history accumulation (deduplicated) ───────────────────────
 
-    if (newDoc.hr != null) {
+    // 2. UPDATE CHART HISTORY EXTRACTION (Defensive Fallback for Clean Break)
+    // Extract hr/rr defensively to support both sleep_monitor (flat) and BM (nested)
+    const hr = newDoc.hr ?? newDoc.devices?.BM?.vitals?.hr;
+    const rr = newDoc.br ?? newDoc.rr ?? newDoc.devices?.BM?.vitals?.rr;
+
+    if (hr != null) {
       setHrHistory(prev => {
         const isDuplicate = prev.some(item => 
           (item.epoch && item.epoch === newDoc.epoch) || 
@@ -149,7 +153,7 @@ export function useTelemetryProcessor() {
         const updated = [...prev, {
           timestamp: newDoc.iso_timestamp,
           epoch: newDoc.epoch,
-          value: newDoc.hr,
+          value: hr, // <-- Use extracted variable
           confidence: newDoc.heartbeat_confidence,
           time: timeLabel
         }];
@@ -157,7 +161,7 @@ export function useTelemetryProcessor() {
       });
     }
 
-    if (newDoc.br != null) {
+    if (rr != null) {
       setRrHistory(prev => {
         const isDuplicate = prev.some(item => 
           (item.epoch && item.epoch === newDoc.epoch) || 
@@ -168,7 +172,7 @@ export function useTelemetryProcessor() {
         const updated = [...prev, {
           timestamp: newDoc.iso_timestamp,
           epoch: newDoc.epoch,
-          value: newDoc.br,
+          value: rr, // <-- Use extracted variable
           confidence: newDoc.breath_confidence,
           time: timeLabel
         }];
@@ -176,13 +180,7 @@ export function useTelemetryProcessor() {
       });
     }
 
-    if (newDoc.devices?.BM?.ecg_wave_batch) {
-      setEcgWaveHistory(prev => [...prev, ...newDoc.devices.BM.ecg_wave_batch].slice(-WAVE_MAX_POINTS));
-    }
 
-    if (newDoc.devices?.BM?.spo2_wave_batch) {
-      setSpo2WaveHistory(prev => [...prev, ...newDoc.devices.BM.spo2_wave_batch].slice(-WAVE_MAX_POINTS));
-    }
 
     // ── Alert derivation from flag transitions ───────────────────────────
 
@@ -207,9 +205,9 @@ export function useTelemetryProcessor() {
 
     // NEWS2 Score / Cardiac Risk Alerts on transition
     const bmDevice = newDoc.devices?.BM;
-    const news2Score = bmDevice?.news2_score;
-    const news2Band = bmDevice?.news2_band;
-    const cardiacRiskLabel = bmDevice?.cardiac_risk_label;
+    const news2Score = bmDevice?.clinical?.news2?.total_score;
+    const news2Band = bmDevice?.clinical?.news2?.band;
+    const cardiacRiskLabel = bmDevice?.clinical?.fusion?.final_risk_level;
 
     if (news2Score != null) {
       if (prevFlags._news2_score !== news2Score) {
@@ -306,7 +304,5 @@ export function useTelemetryProcessor() {
     lastUpdate,
     processDoc,
     initializeHistory,
-    ecgWaveHistory,
-    spo2WaveHistory,
   };
 }

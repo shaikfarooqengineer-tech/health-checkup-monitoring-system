@@ -103,6 +103,31 @@ c:\olt-innovation-team-portal\health-check-up-monitoring-system\frontend
         └── validation.js             # Form validation utilities
 ```
 
+## Phase 7 Execution: Frontend Zod Schemas & State Processor (v2.0.0 Clean Break)
+- **Strict Nested Zod Schemas**: Refactored `BerryDeviceSchema` in `telemetrySchema.js` to enforce the v2.0.0 Clean Break. Removed all legacy flat fields (`hr`, `rr`, `news2_score`, `ecg_wave_batch`) and replaced them with strictly typed nested sub-schemas (`VitalsMetricsSchema`, `WaveformChannelSchema`, `ClinicalDataSchema`).
+- **Waveform State Elimination**: Removed `ecgWaveHistory` and `spo2WaveHistory` from `useState` in `useTelemetryProcessor.js`. High-frequency waveform arrays are now passed directly on `liveDoc.devices.BM.waveforms` for Canvas components to consume via `useRef`, preventing React re-render UI freezing.
+- **Defensive Chart History Extraction**: Updated `hrHistory` and `rrHistory` accumulation logic to use defensive fallbacks (`newDoc.hr ?? newDoc.devices?.BM?.vitals?.hr`), ensuring 1Hz trend charts render correctly for both `sleep_monitor` (flat) and `BM` (nested) devices.
+- **Clinical Alert Path Migration**: Updated `processDoc` alert derivation logic to read from the new nested v2.0.0 paths (`bmDevice?.clinical?.news2?.total_score` and `bmDevice?.clinical?.fusion?.final_risk_level`), ensuring NEWS2 and Cardiac Risk alerts continue.
+
+---
+
+## Phase 8 Execution: Medical-Grade Waveform Canvas Engine & Clinical UX Rules
+- **Hardware-Accelerated Renderer**: Created `MedicalWaveformRenderer` in `utils/medicalWaveformRenderer.js` utilizing HTML5 Canvas 2D and `requestAnimationFrame` for 60/120 FPS oscilloscope rendering.
+- **Clinical UX Rule 1 (Strict Sweep Speed)**: The animation loop consumes samples at the exact native rate (e.g., 250Hz). If the browser lags, samples are dropped rather than applying a "catchup factor", ensuring the physical 25mm/s sweep speed remains perfectly calibrated for clinical interval measurement.
+- **Clinical UX Rule 2 (Tab-Gated Rendering)**: The React wrapper explicitly calls `renderer.stop()` when the user switches away from the "BM" tab, preventing background CPU/GPU drain and battery depletion.
+- **Clinical UX Rule 3 (Responsive Grid)**: Implemented a `ResizeObserver` in the React wrapper that triggers the renderer's `resize()` method, instantly recalculating the `pxPerMm` ratio and redrawing the 1mm/5mm medical grid without distorting the waveform.
+- **Lead-Off Simulation**: Implemented `renderLeadOffFrame()` to draw a dashed gray flatline at the vertical midpoint and halt queue processing when hardware `lead_off` or `probe_off` flags are triggered.
+- **Buffer Overflow Protection**: Capped the internal FIFO queue at 2 seconds of data. If the browser tab is backgrounded and data accumulates, the oldest samples are dropped to maintain a real-time visual representation upon focus.
+
+---
+
+## Phase 9 Execution: Waveform Panel Components & Tab Gating (Canvas Integration)
+- **React/Canvas Decoupling**: Refactored `EcgWaveformPanel.jsx` and `Spo2PlethChart.jsx` to remove legacy `waveHistory` props. Components now accept `liveDoc` and extract waveform arrays directly from `liveDoc.devices.BM.waveforms`.
+- **Lifecycle Management**: Integrated the Phase 8 `MedicalWaveformRenderer` class. The React components manage the renderer's lifecycle via `start()` and `stop()` methods, eliminating the need for React to track `requestAnimationFrame` IDs.
+- **Tab-Gated CPU/GPU Savings**: Implemented strict `useEffect` hooks that call `renderer.stop()` when `activeTab !== "BM"`, ensuring zero background processing overhead when viewing the Non-Contact Sleep Monitor tab.
+- **Responsive Medical Grids**: Attached a `ResizeObserver` to the canvas elements that triggers `renderer.resize()`, ensuring the 1mm/5mm clinical grid and sweep speed remain physically calibrated regardless of browser window or sidebar state.
+- **Clinical Overlays**: Added absolute-positioned, animated warning badges ("⚠ ECG LEAD OFF" / "⚠ SPO2 PROBE OFF") that trigger when the hardware `lead_off` or `probe_off` flags are detected in the v2.0.0 payload.
+
 ---
 
 ## 4. Frontend Technology Stack
@@ -391,3 +416,15 @@ A future `devices.sleep_monitor` and `devices.BM` key will appear additively on 
 ## 24. Phase 5 Fixes: Defensive Formatting
 
 - **VitalsGrid Defensive Formatting**: Fixed a `TypeError: distanceVal.toFixed is not a function` runtime crash caused by inconsistent telemetry payload types (e.g., `{di: false}` vs `{di: 0.46}`). Applied strict defensive guards (`!= null && typeof val !== "boolean" && !isNaN(Number(val))`) across all `.toFixed()` usages in `VitalsGrid.jsx` (specifically for distance, sleep quality, cardiac risk probability, heartbeat confidence, and breath confidence), ensuring graceful fallbacks.
+
+## Phase 10 Execution: Tab-Scoped Metadata & Backend Collection Fix
+- **Backend Collection Fix**: Corrected _resolve_berry_device in 	elemetry_service.py to query 	elemetry_db["berry-vitals"] (hyphen, not underscore) and sort by 	imestamps.epoch to align with the v2.0.0 schema and Phase 2 indexes. Explicitly nullifies timestamps in the source: "empty" return object to prevent legacy data leakage.
+- **Frontend Scoped Timestamps**: Introduced ctiveLastTelemetry and hasActiveTelemetry memos in PatientMonitor.js to derive the "Last Telemetry" timestamp exclusively from the active tab's device object (ssignedDevices.BM or ssignedDevices.sleep_monitor). This prevents the sleep monitor's historical timestamp from bleeding into the Berry Wearable tab's status badge.
+- **DeviceCard Isolation**: Updated DeviceCard props on the BM tab to read strictly from ssignedDevices.BM.device (e.g., attery_pct, hardware, irmware), completely decoupling it from root-level liveDoc legacy fields.
+- **Empty State Gracefulness**: Verified that VitalsGrid.jsx defensive fallbacks (?? "") naturally handle source: "empty" payloads without crashing or displaying stale non-contact data.
+
+## Phase 11 Execution: Scoped Footer Metadata & Empty State Clinical Badges
+- **Footer Context Alignment**: Updated PatientMonitor.js to pass ctiveTelemetry-scoped isoTimestamp and eventId to FooterBar, preventing the footer from displaying stale sleep_monitor metadata when the "BM" tab is active.
+- **Clinical Empty State Protection**: Refactored VitalsGrid.jsx to introduce a hasNews2Data guard. When 
+ews2_score is missing or null, the UI now renders a neutral slate "Awaiting Data" badge and "Awaiting clinical data..." sublabel, eliminating false "Normal" clinical reassurance.
+- **v2.0.0 Schema Alignment**: Updated NEWS2 and HRV data extraction in VitalsGrid.jsx to explicitly check nested v2.0.0 paths (	elemetry?.clinical?.news2?.total_score and 	elemetry?.clinical?.hrv?.label), ensuring accurate rendering of the new analytics payload structure.

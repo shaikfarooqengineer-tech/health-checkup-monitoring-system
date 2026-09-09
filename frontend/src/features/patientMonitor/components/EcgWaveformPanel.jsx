@@ -1,86 +1,66 @@
 import React, { useEffect, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Activity } from "lucide-react";
+import { MedicalWaveformRenderer } from "../utils/medicalWaveformRenderer";
 
-export default React.memo(function EcgWaveformPanel({ waveHistory = [], isOnline = false, activeTab = "BM" }) {
+export default React.memo(function EcgWaveformPanel({ liveDoc, activeTab }) {
   const canvasRef = useRef(null);
+  const rendererRef = useRef(null);
+  const resizeObserverRef = useRef(null);
 
+  // Derive state directly from the nested v2.0.0 payload
+  const isOnline = liveDoc?.devices?.BM?.is_online ?? false;
+  const isLeadOff = liveDoc?.devices?.BM?.waveforms?.ecg?.lead_off ?? false;
+
+  // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!canvasRef.current) return;
 
-    // Handle high-DPI screens
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * window.devicePixelRatio;
-    canvas.height = rect.height * window.devicePixelRatio;
-    ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    rendererRef.current = new MedicalWaveformRenderer(canvasRef.current, {
+      sampleRate: 250,
+      color: "#00FF41", // Medical Phosphor Green
+    });
 
-    const width = rect.width;
-    const height = rect.height;
+    // UX RULE: Responsive Grid Recalculation on window/sidebar resize
+    resizeObserverRef.current = new ResizeObserver(() => {
+      rendererRef.current?.resize();
+    });
+    resizeObserverRef.current.observe(canvasRef.current);
 
-    // Clear canvas with dark slate background (safe color)
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, width, height);
+    // Start the internal Canvas animation loop
+    rendererRef.current.start();
 
-    if (activeTab !== "BM" || waveHistory.length === 0) {
-      return;
+    return () => {
+      rendererRef.current?.stop();
+      resizeObserverRef.current?.disconnect();
+    };
+  }, []);
+
+  // 2. UX RULE: Tab-Gated Rendering (Pause/Resume to save CPU/GPU)
+  useEffect(() => {
+    if (activeTab === "BM") {
+      rendererRef.current?.start();
+    } else {
+      rendererRef.current?.stop(); // Halt loop when viewing Sleep Monitor tab
     }
+  }, [activeTab]);
 
-    // Draw medical grid lines
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 0.5;
-    const gridSize = 20;
-    for (let x = 0; x < width; x += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
+  // 3. Data Ingestion & Lead-Off Handling
+  useEffect(() => {
+    if (!rendererRef.current || activeTab !== "BM") return;
+
+    const ecgData = liveDoc?.devices?.BM?.waveforms?.ecg;
+    if (!ecgData) return;
+
+    if (ecgData.lead_off) {
+      rendererRef.current.renderLeadOffFrame();
+    } else {
+      rendererRef.current.ingestBatch(ecgData.samples, ecgData.gaps || []);
     }
-    for (let y = 0; y < height; y += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
+  }, [liveDoc, activeTab]);
 
-    // Draw ECG wave (neon green)
-    ctx.strokeStyle = "#10b981";
-    ctx.lineWidth = 2;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-
-    // Dynamic normalization
-    let min = Math.min(...waveHistory);
-    let max = Math.max(...waveHistory);
-    if (max === min) {
-      min -= 1;
-      max += 1;
-    }
-    const range = max - min;
-    const padding = height * 0.15;
-    const drawHeight = height - padding * 2;
-
-    const pointsToDraw = waveHistory;
-    const totalPoints = pointsToDraw.length;
-
-    ctx.beginPath();
-    for (let i = 0; i < totalPoints; i++) {
-      const x = (i / (totalPoints - 1 || 1)) * width;
-      const yVal = pointsToDraw[i];
-      const y = padding + drawHeight - ((yVal - min) / range) * drawHeight;
-
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.stroke();
-  }, [waveHistory, isOnline]);
-
-  if (activeTab !== "BM" || waveHistory.length === 0) {
+  // Strict Tab Gating: Zero DOM rendering if not on BM tab
+  if (activeTab !== "BM") {
     return null;
   }
 
@@ -91,20 +71,24 @@ export default React.memo(function EcgWaveformPanel({ waveHistory = [], isOnline
           <Activity className={`w-4 h-4 ${isOnline ? "text-emerald-400 animate-pulse" : "text-slate-500"}`} />
           Live ECG Waveform [BM]
         </CardTitle>
-        <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${
-          isOnline 
-            ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" 
-            : "bg-rose-500/10 text-rose-400 border-rose-500/20"
-        }`}>
-          {isOnline ? "Real-time" : "Offline"}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] font-mono text-slate-500">25 mm/s · 250 Hz</span>
+          <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${isOnline ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" : "bg-rose-500/10 text-rose-400 border-rose-500/20"}`}>
+            {isOnline ? "Real-time" : "Offline"}
+          </span>
+        </div>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent className="p-0 relative">
         <canvas
           ref={canvasRef}
-          className="w-full h-40 display-block"
+          className="w-full block"
           style={{ width: "100%", height: "160px" }}
         />
+        {isLeadOff && (
+          <div className="absolute top-2 left-1/2 -translate-x-1/2 text-xs font-mono text-yellow-400 bg-black/70 px-3 py-1 rounded border border-yellow-500/30 animate-pulse">
+            ⚠ ECG LEAD OFF
+          </div>
+        )}
       </CardContent>
     </Card>
   );

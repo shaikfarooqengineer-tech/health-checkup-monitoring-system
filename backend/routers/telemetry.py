@@ -49,11 +49,17 @@ async def ingest_telemetry(data: IngestionPayload):
     server_ts = datetime.now(timezone.utc).isoformat()
     data.payload["server_ts"] = server_ts
 
-    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION
-    if device_type == "BM" or data.collection == "berry-vitals":
+    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION (v2.0.0 Dual-Topic Aware)
+    topic = data.payload.get("topic")
+    
+    if topic == "analytics":
+        target_collection = "berry-analytics"
+        cache_event_type = "berry-analytics"
+    elif topic == "berry-vitals" or device_type == "BM" or data.collection == "berry-vitals":
         target_collection = "berry-vitals"
         cache_event_type = "berry-vitals"
     else:
+        # Legacy non-contact sensor routing
         allowed_collections = ["vitals", "sleep", "alerts"]
         target_collection = data.collection if data.collection in allowed_collections else "vitals"
         cache_event_type = data.payload.get("event_type") or data.payload.get("schema") or target_collection
@@ -75,8 +81,41 @@ async def ingest_telemetry(data: IngestionPayload):
         resolved = await resolve_telemetry(patient_id)
         await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved))
 
-    # 4. PERSIST TO DEDICATED MONGO COLLECTION
-    asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
+    # 4. PERSIST TO DEDICATED MONGO COLLECTION (WITH WAVEFORM STRIPPING)
+    if target_collection == "berry-vitals":
+        # Shallow copy is sufficient since we only pop the top-level 'waveforms' key
+        vitals_doc = data.payload.copy()
+        waveform_data = vitals_doc.pop("waveforms", None)
+        
+        # Prepare tasks for concurrent background execution
+        tasks = [telemetry_db["berry-vitals"].insert_one(vitals_doc)]
+        
+        if waveform_data:
+            # Extract epoch for waveform document (defensive fallback for nested/flat epochs)
+            epoch_val = (
+                vitals_doc.get("timestamps", {}).get("epoch") 
+                or vitals_doc.get("epoch") 
+                or 0
+            )
+            waveform_doc = {
+                "device_id": data.device_serial,
+                "epoch": epoch_val,
+                # CRITICAL: Native datetime object required for MongoDB TTL index to function
+                "_ttl_at": datetime.now(timezone.utc),  
+                "waveforms": waveform_data
+            }
+            tasks.append(telemetry_db["berry-waveforms"].insert_one(waveform_doc))
+            
+        # Execute both inserts concurrently in the background
+        asyncio.create_task(asyncio.gather(*tasks))
+        
+    elif target_collection == "berry-analytics":
+        # Analytics payloads do not contain waveforms, insert directly
+        asyncio.create_task(telemetry_db["berry-analytics"].insert_one(data.payload))
+        
+    else:
+        # Legacy non-contact routing
+        asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
 
     # 5. ASYNC DEVICE LAST_SEEN TIMESTAMP UPDATE
     if patient_id:

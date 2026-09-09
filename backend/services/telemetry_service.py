@@ -276,6 +276,8 @@ async def _resolve_berry_device(device: dict) -> dict:
     """Helper resolving single-schema Berry telemetry from Valkey or berry-vitals Mongo collection."""
     serial = device["device_serial"]
     doc = None
+
+    # 1. Valkey Read
     if valkey_manager.client:
         try:
             cached = await valkey_manager.client.get(f"telemetry:berry-vitals:{serial}")
@@ -284,11 +286,13 @@ async def _resolve_berry_device(device: dict) -> dict:
         except Exception as e:
             logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
 
+    # 2. Mongo Fallback
     if not doc:
-        doc = await telemetry_db["berry_vitals"].find_one(
-            {"device_id": serial}, sort=[("ts", -1)], projection={"_id": 0}
+        doc = await telemetry_db["berry-vitals"].find_one(
+            {"device_id": serial}, sort=[("timestamps.epoch", -1), ("ts", -1)], projection={"_id": 0}
         )
 
+    # Trigger safe early return overlay if no telemetry frames exist across any collection
     if not doc:
         return {
             "device_id": serial,
@@ -296,20 +300,35 @@ async def _resolve_berry_device(device: dict) -> dict:
             "source": "empty",
             "is_online": False,
             "reason": "No telemetry received yet",
+            "timestamps": None,
+            "epoch": 0
         }
 
-    doc.pop("_id", None)  # Defensive cleanup of MongoDB ObjectIds
-    epoch = _extract_epoch(doc)
-    current_epoch = int(datetime.now(timezone.utc).timestamp())
-    is_online = (current_epoch - epoch) < 60 if epoch > 0 else False
+    vitals_epoch = int(doc.get("timestamps", {}).get("epoch", 0)) if doc else 0
+    if vitals_epoch == 0 and doc:
+        vitals_epoch = int(doc.get("epoch", 0))
 
-    return {
-        **doc,
+    current_epoch = int(datetime.now(timezone.utc).timestamp())
+    is_online = (current_epoch - vitals_epoch) < 60 if vitals_epoch > 0 else False
+
+    fused_bm_state = {
         "device_id": serial,
         "device_type": "BM",
         "is_online": is_online,
         "source": "live",
+        "epoch": vitals_epoch,
+        "device": doc.get("device", {}),
+        "patient": doc.get("patient", {}),
+        "timestamps": doc.get("timestamps", {}),
+        "signal_quality": doc.get("signal_quality", {}),
+        "vitals": doc.get("vitals", {}),
+        "waveforms": doc.get("waveforms", {}),
+        "clinical": doc.get("clinical", {}),
+        "triggers_alarms": doc.get("triggers_alarms", {}),
+        "metadata": doc.get("metadata", {})
     }
+
+    return fused_bm_state
 
 
 def validate_device_available(device_doc: dict):

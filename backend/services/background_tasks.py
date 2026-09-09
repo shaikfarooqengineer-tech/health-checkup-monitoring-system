@@ -20,40 +20,68 @@ logger = logging.getLogger(__name__)
 
 
 # OPTIMIZATION: Processes all device synchronizations concurrently using a Semaphore limits
-async def sync_single_device(device, semaphore: asyncio.Semaphore):
+async def sync_single_device(device: dict, semaphore: asyncio.Semaphore):
     """Syncs a single device's last_seen timestamp concurrently using device-type collection routing."""
+    device_serial = device["device_serial"]
+    device_type = device.get("device_type", "sleep_monitor")
+
     async with semaphore:
         try:
-            device_serial = device["device_serial"]
-            device_type = device.get("device_type", "sleep_monitor")
+            # 1. TARGET CORRECT COLLECTION & PROJECTION
+            if device_type == "BM":
+                latest_doc = await telemetry_db["berry-vitals"].find_one(
+                    {"device_id": device_serial},
+                    sort=[("timestamps.epoch", -1)],
+                    # Project the nested timestamps object for v2.0.0 schema
+                    projection={"_id": 0, "timestamps": 1, "device": 1} 
+                )
+            else:
+                latest_doc = await telemetry_db.vitals.find_one(
+                    {"device_id": device_serial},
+                    sort=[("ts", -1)],
+                    projection={"_id": 0, "iso_timestamp": 1, "epoch": 1, "ts": 1}
+                )
 
-            # Route query to correct collection based on device type
-            target_collection = telemetry_db["berry-vitals"] if device_type == "BM" else telemetry_db.vitals
+            if not latest_doc:
+                return
 
-            latest_vitals = await target_collection.find_one(
-                {"device_id": device_serial},
-                sort=[("ts", -1)],
-                projection={"_id": 0, "iso_timestamp": 1, "epoch": 1, "ts": 1}
-            )
+            # 2. PARSE TIMESTAMPS DEFENSIVELY
+            iso_val = None
+            epoch_val = 0
 
-            if latest_vitals:
-                now_iso = datetime.now(timezone.utc).isoformat()
-                if latest_vitals.get("iso_timestamp"):
-                    iso_val = latest_vitals["iso_timestamp"]
-                elif latest_vitals.get("epoch") or latest_vitals.get("ts"):
-                    ep = latest_vitals.get("epoch") or latest_vitals.get("ts")
-                    if ep > 1e11:  # Convert milliseconds to seconds
-                        ep = ep / 1000
-                    iso_val = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if device_type == "BM":
+                # v2.0.0 Nested Timestamp Extraction
+                timestamps_obj = latest_doc.get("timestamps", {})
+                iso_val = timestamps_obj.get("iso_timestamp")
+                epoch_val = timestamps_obj.get("epoch") or timestamps_obj.get("ts")
+            else:
+                # Legacy Flat Timestamp Extraction
+                iso_val = latest_doc.get("iso_timestamp")
+                epoch_val = latest_doc.get("epoch") or latest_doc.get("ts")
+
+            # 3. NORMALIZE EPOCH (Handle $numberLong and ms-to-s conversion)
+            if not iso_val and epoch_val:
+                if isinstance(epoch_val, dict) and "$numberLong" in epoch_val:
+                    epoch_val = int(epoch_val["$numberLong"])
+                elif isinstance(epoch_val, (int, float)):
+                    epoch_val = int(epoch_val)
                 else:
-                    iso_val = now_iso
+                    epoch_val = 0
 
+                if epoch_val > 1e11:  # Convert milliseconds to seconds
+                    epoch_val = int(epoch_val / 1000)
+
+                if epoch_val > 0:
+                    iso_val = datetime.fromtimestamp(epoch_val, tz=timezone.utc).isoformat()
+
+            # 4. UPDATE LAST_SEEN
+            if iso_val:
                 await db.devices.update_one(
                     {"device_serial": device_serial},
-                    {"$set": {"last_seen": iso_val, "updated_at": now_iso}}
+                    {"$set": {"last_seen": iso_val, "updated_at": datetime.now(timezone.utc).isoformat()}}
                 )
         except Exception as e:
-            logger.error(f"sync_single_device error for {device.get('device_serial')}: {e}")
+            logger.error(f"Failed to sync last_seen for {device_serial}: {e}")
 
 
 async def sync_last_seen():
@@ -121,57 +149,33 @@ async def valkey_telemetry_subscriber():
                     try:
                         payload = json.loads(message["data"])
                         
-                        # ──────────────────────────────────────────────────────────
-                        # CRITICAL DEPENDENCY: DYNAMIC IN-MEMORY TELEMETRY UNWRAPPING
-                        # If this message is wrapped in an event envelope, extract the flat inner payload
-                        # immediately so React elements do not experience key dropouts.
-                        # ──────────────────────────────────────────────────────────
-                        is_enveloped = "payload" in payload and "event_type" in payload
-                        if is_enveloped:
-                            envelope = payload
-                            payload = envelope["payload"]
-                            
-                            # Preserve essential event descriptors and routing parameters
-                            payload["event_type"] = envelope.get("event_type")
-                            payload["timestamp"] = envelope.get("timestamp")
-                            
-                            # CRITICAL LOGIC CORRECTION: Device Serial matches our primary database mappings.
-                            # Ensure we prioritize the true hardware MAC (e.g. BM-...) from the inner payload
-                            inner_id = payload.get("device_id") or payload.get("did")
-                            outer_id = envelope.get("device_id")
-                            
-                            if inner_id and "esp" not in str(inner_id).lower():
-                                device_serial = inner_id
-                            elif outer_id and "esp" not in str(outer_id).lower():
-                                device_serial = outer_id
-                            else:
-                                device_serial = inner_id or outer_id
-                                
-                            payload["device_id"] = device_serial
-                        else:
-                            device_serial = payload.get("device_id") or payload.get("did")
+                        # 1. DEFENSIVE DEVICE SERIAL EXTRACTION (Matches Phase 3 Ingest)
+                        device_serial = (
+                            payload.get("device", {}).get("device_id") 
+                            or payload.get("device_id") 
+                            or payload.get("client_id") # Legacy fallback
+                        )
                         
                         if not device_serial:
+                            logger.warning("Pub/Sub message missing device_serial, skipping.")
                             continue
-                            
-                        # ─── OPTIMIZATION: DYNAMIC RAM CACHE FOR DASHBOARD/CHART HYDRATION ───
-                        # Instantly stores flat parsed telemetry representation inside Valkey RAM
-                        raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
+
+                        # 2. DUAL-TOPIC NAMESPACE ROUTING
+                        topic = payload.get("topic")
                         
-                        # Force cache event type to berry-vitals if payload comes from BM device
-                        if payload.get("device_type") == "BM" or raw_event_type == "berry-vitals":
-                            event_type = "berry-vitals"
+                        if topic == "analytics":
+                            cache_key = f"telemetry:berry-analytics:{device_serial}"
+                        elif topic == "berry-vitals" or payload.get("device_type") == "BM":
+                            cache_key = f"telemetry:berry-vitals:{device_serial}"
                         else:
-                            event_type = raw_event_type
-                            
-                        if device_serial and valkey_manager.client:
-                            cache_key = f"telemetry:{event_type}:{device_serial}"
+                            # Legacy non-contact sensor routing
+                            raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
+                            cache_key = f"telemetry:{raw_event_type}:{device_serial}"
+
+                        # 3. CACHE WRITE & WEBSOCKET BROADCAST
+                        if valkey_manager.client:
                             try:
-                                await valkey_manager.client.setex(
-                                    cache_key, 
-                                    3600, # Cache TTL ensures history endpoints fetch real status dynamically
-                                    json.dumps(payload)
-                                )
+                                await valkey_manager.client.setex(cache_key, 3600, json.dumps(payload))
                             except Exception as ce:
                                 logger.debug(f"Failed to cache payload in Valkey RAM: {ce}")
                             

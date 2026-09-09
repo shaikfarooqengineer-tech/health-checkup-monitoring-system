@@ -6,7 +6,7 @@
 import uuid
 from enum import Enum
 from datetime import datetime
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Any, Union, Literal
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
@@ -342,54 +342,154 @@ class KnowledgeArticleCreate(BaseModel):
     tags: List[str] = []
 
 
-class BerryTelemetryPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+# ==========================================
+# v2.0.0 Unified Telemetry Sub-Schemas
+# ==========================================
 
-    event_id: str
+class DeviceMetadata(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     device_type: str = "BM"
     device_id: str
-    firmware: Optional[float] = None
-    client_id: Optional[str] = None
-    status: Optional[str] = None
+    firmware: Optional[str] = "1.0.0"
+    hardware: Optional[str] = None
+    status: Optional[int] = 0
     uptime_ms: Optional[int] = None
-    ts: int
-    epoch: int
-    iso_timestamp: str
-    event_type: str = "vitals"
-    timestamp: str
-    patient_id: Optional[str] = None
+    battery_pct: Optional[int] = 100
 
+class TimestampsInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    epoch: Union[int, float]  # Robust against float-epoch aggregators
+    ts: Union[int, float]
+    iso_timestamp: str
+    timestamp: str
+    window_start_ms: Optional[int] = None
+    window_end_ms: Optional[int] = None
+    window_duration_ms: Optional[int] = 1000
+
+class VitalsMetrics(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     hr: Optional[float] = None
     rr: Optional[float] = None
-    sys: Optional[int] = None
-    dia: Optional[int] = None
-    mean_bp: Optional[int] = None
-    cuff_pressure: Optional[int] = 0
     spo2: Optional[float] = None
+    pulse_rate: Optional[float] = None
     temp: Optional[float] = None
-    height_cm: Optional[float] = None
-    weight_kg: Optional[float] = None
+    sys: Optional[float] = None
+    dia: Optional[float] = None
+    mean_bp: Optional[float] = None
+    cuff_pressure: Optional[float] = 0.0
 
+class WaveformChannel(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    sample_rate_hz: int
+    # CRITICAL: List[Union[int, float]] prevents Python memory coercion overhead 
+    # when ingesting thousands of raw 8-bit/7-bit ADC integer counts per second.
+    samples: List[Union[int, float]] = Field(default_factory=list)
+    sample_count: int
+    sequence_start: Optional[int] = None
+    sequence_end: Optional[int] = None
+    gaps: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    batch_timestamp_ms: Optional[int] = None
+    freeze_threshold_ms: Optional[int] = 150
+    gain: Optional[float] = 1.0
+    units: Optional[str] = "adc_counts"
+    adc_resolution_bits: Optional[int] = 8
+    lead_off: Optional[bool] = False
+    probe_off: Optional[bool] = False
+
+class SignalQuality(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     ecg_status: Optional[int] = 0
+    ecg_quality: Optional[str] = "GOOD"
     spo2_status: Optional[int] = 0
+    spo2_quality: Optional[str] = "GOOD"
     temp_status: Optional[int] = 0
     nibp_status: Optional[int] = 0
+    hrv_quality: Optional[str] = "GOOD"
+    data_freshness: Optional[Dict[str, Any]] = Field(default_factory=dict)
 
-    news2_score: Optional[int] = None
-    news2_band: Optional[str] = None
-    cardiac_risk_label: Optional[str] = None
-    cardiac_risk_probability: Optional[float] = None
-    fusion_condition: Optional[str] = None
+# --- Clinical Analytics Sub-Models (Topic B) ---
+class ClinicalNews2(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    valid: bool = True
+    is_partial: bool = False
+    total_score: int = 0
+    band: Optional[str] = None
+    breakdown: Optional[Dict[str, int]] = Field(default_factory=dict)
+    missing_vitals: Optional[List[str]] = Field(default_factory=list)
+    has_red_score: bool = False
+    clinical_response: Optional[str] = None
+
+class ClinicalHRV(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    valid: bool = True
+    confirmed: bool = False
+    label: Optional[str] = None
+    confidence: Optional[float] = None
+    probabilities: Optional[Dict[str, float]] = Field(default_factory=dict)
+    quality_flag: Optional[str] = "GOOD"
+    explanation: Optional[str] = None
+    rhythm_summary: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    rmssd: Optional[float] = None
+    sdnn: Optional[float] = None
+
+class ClinicalFusion(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    final_condition: Optional[str] = None
     final_risk_level: Optional[str] = None
     final_explanation: Optional[str] = None
+    decision_source_summary: Optional[str] = None
+    window_start: Optional[float] = None
+    window_end: Optional[float] = None
+    persistence: Optional[Dict[str, Any]] = Field(default_factory=dict)
 
-    ecg_wave_batch: List[int] = Field(default_factory=list)
-    spo2_wave_batch: List[int] = Field(default_factory=list)
+class ClinicalData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    news2: Optional[ClinicalNews2] = None
+    hrv: Optional[ClinicalHRV] = None
+    fusion: Optional[ClinicalFusion] = None
+    recovery_index: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    hr_status: Optional[Dict[str, Any]] = Field(default_factory=dict)
 
-    schema_name: str = Field(default="telemetry", alias="schema")
-    site_id: Optional[str] = None
-    room_id: Optional[str] = None
-    bb: Optional[float] = None
+class TriggersAlarmsData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    alarm: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    triggers: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    bp_trigger_state: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    monitoring_interval: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    deviation_score: Optional[float] = 0
+    monitoring_mode: Optional[str] = "Routine"
+
+class UnifiedBerryTelemetryPayload(BaseModel):
+    """
+    v2.0.0 Dual-Topic Unified Telemetry Schema.
+    Validates both Topic A (berry-vitals) and Topic B (analytics) payloads.
+    """
+    model_config = ConfigDict(extra="ignore")
+    
+    event_id: Optional[str] = None
+    event_sequence: Optional[int] = None
+    
+    # Strict Literal validation for the dual-topic routing
+    topic: Literal["berry-vitals", "analytics"] = "berry-vitals"
+    
+    _schema_version: str = "2.0.0"
+    _schema_name: str = "oltmed-unified-telemetry"
+    event_type: str = "berry-vitals"
+    
+    device: DeviceMetadata
+    patient: Optional[Dict[str, Any]] = None
+    timestamps: TimestampsInfo
+    
+    # --- Topic A Specific (Optional for Topic B) ---
+    signal_quality: Optional[SignalQuality] = None
+    vitals: Optional[VitalsMetrics] = None
+    waveforms: Optional[Dict[str, WaveformChannel]] = None
+    
+    # --- Topic B Specific (Optional for Topic A) ---
+    clinical: Optional[ClinicalData] = None
+    triggers_alarms: Optional[TriggersAlarmsData] = None
+    
+    metadata: Optional[Dict[str, Any]] = None
 
 
 class IngestionPayload(BaseModel):

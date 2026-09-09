@@ -1008,3 +1008,52 @@ No functional code was modified as part of this audit.
   - When `device_type == "BM"`, queries `telemetry_db["berry-vitals"]` collection.
   - When `device_type == "sleep_monitor"` (or omitted default), queries `telemetry_db.vitals` collection.
 - **Normalization & Response Format**: Returns chronologically ordered (`reversed(raw_history)`), normalized data points (`normalize_telemetry_point`) with time window filtering (`WINDOW_MAP`).
+
+---
+
+## Phase 1 Execution: v2.0.0 Pydantic Data Contracts & Dual-Topic Schema Migration (Clean Break)
+- **Legacy Model Removal**: Completely deleted the legacy flat `BerryTelemetryPayload` class. Verified safe removal as `routers/telemetry.py` relies on the generic `IngestionPayload` (`payload: dict`) and does not strictly type-check against the old model.
+- **New Sub-Models**: Added strictly typed nested Pydantic models: `DeviceMetadata`, `TimestampsInfo`, `VitalsMetrics`, `WaveformChannel`, `SignalQuality`, `ClinicalData` (including `ClinicalNews2`, `ClinicalHRV`, `ClinicalFusion`), and `TriggersAlarmsData`.
+- **Root Model**: Implemented `UnifiedBerryTelemetryPayload` supporting dual topics via `Literal["berry-vitals", "analytics"]`. Topic A and Topic B specific fields are explicitly `Optional` to prevent validation rejections on partial payloads.
+- **Performance Optimization**: Waveform `samples` arrays are strictly typed as `List[Union[int, float]]` to eliminate Python memory allocation overhead from coercing thousands of raw ADC integer counts to floats per second.
+- **Robustness**: `TimestampsInfo` epochs accept `Union[int, float]` to prevent validation drops from aggregator float-epoch variations. `ConfigDict(extra="ignore")` applied globally across all sub-models for forward firmware compatibility.
+
+---
+
+## Phase 2 Execution: Database Multi-Collection Isolation & TTL Indexing
+- **Index Refactoring**: Updated `create_indexes()` in `backend/db/mongo.py`. Preserved the non-contact sensor indexes (`vitals`, `sleep`, `alerts`).
+- **Berry Vitals**: Retained flat indexes (to support ingestion-layer top-level `device_id` injection) and added a new nested-path index (`device.device_id`, `timestamps.epoch`) for flexible query support.
+- **Berry Analytics**: Created a new set of indexes for the `berry-analytics` collection, including flat `device_id`, nested `device.device_id`, and a dedicated index on `clinical.news2.total_score` for risk-based sorting.
+- **Berry Waveforms & TTL Strategy**: Created a query index for `berry-waveforms`. Critically, added a 24-hour TTL index (`expireAfterSeconds=86400`) on a new field `_ttl_at`.
+- **Ingestion Prerequisite Note**: Logged the absolute requirement that the ingestion pipeline (`backend/routers/telemetry.py`) MUST inject `_ttl_at` as a native Python `datetime` object (e.g., `datetime.now(timezone.utc)`) for the waveform TTL index to automatically prune data.
+
+---
+
+## Phase 3 Execution: Ingestion Gateway Routing & Waveform Stripping
+- **Dual-Topic Routing**: Updated `ingest_telemetry` to explicitly check the `topic` field (`"berry-vitals"` vs `"analytics"`) for collection and Valkey cache key routing, ensuring analytics payloads do not overwrite 1Hz vitals.
+- **Waveform Stripping**: Implemented payload shallow-copy and `pop("waveforms")` logic before persisting to `telemetry_db["berry-vitals"]`, preventing severe document bloat and WiredTiger cache thrashing.
+- **Concurrent Waveform Persistence**: Stripped waveform arrays are asynchronously inserted into `telemetry_db["berry-waveforms"]` using `asyncio.gather` alongside the vitals insert.
+- **TTL Prerequisite Injection**: Injected `_ttl_at` as a native Python `datetime` object (not an ISO string) into waveform documents, satisfying the strict BSON Date requirement for the MongoDB TTL index created in Phase 2.
+- **Cache Isolation**: Valkey cache keys are now strictly namespaced: `telemetry:berry-vitals:{serial}` for Topic A, `telemetry:berry-analytics:{serial}` for Topic B, and `telemetry:{event_type}:{serial}` for legacy non-contact sensors.
+
+---
+
+## Phase 4 Execution: Telemetry Resolver State Fusion (Strict v2.0.0 Nested Contract)
+- **State Fusion**: Re-engineered `_resolve_berry_device` to execute an `mget` across both `berry-vitals` and `berry-analytics` topics, natively merging them into a unified frame.
+- **Architectural Guard (No Flat Aliases)**: Completely removed all legacy flat aliases (`hr`, `spo2`, `news2_score`, etc.) from the root payload. Imposed a strict v2.0.0 nested structure where data is strictly accessed via its sub-tree (e.g., `devices.BM.vitals.hr`).
+- **Waveform Accuracy**: Waveform properties safely default to `{}` upon Mongo fallback retrieval (where waveforms are correctly stripped), avoiding frontend crashes.
+- **Epoch Rooting**: Only `epoch`, `device_id`, `device_type`, and `is_online` are kept at the object root. This is specifically preserved to support the `useConnectionManager` epoch-guard check out of the box without deep parsing overhead.
+
+---
+
+## Phase 5 Execution: Background Workers & Heartbeat Synchronization (v2.0.0 Alignment)
+- **Nested Timestamp Parsing (`sync_single_device`)**: Refactored the heartbeat worker to project and parse the nested `timestamps` object (`timestamps.iso_timestamp`, `timestamps.epoch`) for BM devices. Includes robust millisecond-to-second conversion and `$numberLong` handling to prevent `last_seen` from defaulting to server time.
+- **Dual-Topic Pub/Sub Routing (`valkey_telemetry_subscriber`)**: Updated the subscriber loop to inspect the `topic` field. Payloads with `topic: "analytics"` are strictly cached under `telemetry:berry-analytics:{serial}`, while `topic: "berry-vitals"` (or `device_type: "BM"`) routes to `telemetry:berry-vitals:{serial}`.
+- **Defensive Serial Extraction**: Implemented fallback chain (`device.device_id` -> `device_id` -> `client_id`) in the subscriber to ensure routing stability across varying MQTT bridge envelope formats.
+- **Real-Time Waveform Preservation**: Confirmed that the Pub/Sub subscriber caches the *full* v2.0.0 payload (including high-frequency `waveforms` arrays) in Valkey to guarantee zero-latency WebSocket delivery to the frontend Canvas renderer, distinct from the MongoDB persistence layer which strips them.
+
+## Phase 10 Execution: Tab-Scoped Metadata & Backend Collection Fix
+- **Backend Collection Fix**: Corrected _resolve_berry_device in 	elemetry_service.py to query 	elemetry_db["berry-vitals"] (hyphen, not underscore) and sort by 	imestamps.epoch to align with the v2.0.0 schema and Phase 2 indexes. Explicitly nullifies timestamps in the source: "empty" return object to prevent legacy data leakage.
+- **Frontend Scoped Timestamps**: Introduced ctiveLastTelemetry and hasActiveTelemetry memos in PatientMonitor.js to derive the "Last Telemetry" timestamp exclusively from the active tab's device object (ssignedDevices.BM or ssignedDevices.sleep_monitor). This prevents the sleep monitor's historical timestamp from bleeding into the Berry Wearable tab's status badge.
+- **DeviceCard Isolation**: Updated DeviceCard props on the BM tab to read strictly from ssignedDevices.BM.device (e.g., attery_pct, hardware, irmware), completely decoupling it from root-level liveDoc legacy fields.
+- **Empty State Gracefulness**: Verified that VitalsGrid.jsx defensive fallbacks (?? "") naturally handle source: "empty" payloads without crashing or displaying stale non-contact data.

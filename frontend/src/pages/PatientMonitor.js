@@ -239,6 +239,25 @@ export default function PatientMonitor() {
       : "—";
   }, [lastUpdate]);
 
+  // 🔹🔹 Scoped Timestamp & Telemetry State for Active Tab 🔹🔹
+  const activeLastTelemetry = useMemo(() => {
+    if (isDual) {
+      const dev = activeTab === "BM" ? assignedDevices.BM : assignedDevices.sleep_monitor;
+      return dev?.timestamps?.iso_timestamp || dev?.iso_timestamp || dev?.timestamp || null;
+    }
+    return activeTelemetry?.timestamps?.iso_timestamp || activeTelemetry?.iso_timestamp || activeTelemetry?.timestamp || null;
+  }, [isDual, activeTab, assignedDevices, activeTelemetry]);
+
+  const hasActiveTelemetry = useMemo(() => {
+    return activeTelemetry?.source !== "empty" && Boolean(activeLastTelemetry);
+  }, [activeTelemetry, activeLastTelemetry]);
+
+  const formattedActiveTime = useMemo(() => {
+    return activeLastTelemetry
+      ? new Date(activeLastTelemetry).toUTCString().replace("GMT", "UTC")
+      : null;
+  }, [activeLastTelemetry]);
+
   const alertLevel = useMemo(() => {
     return getAlertLevel(liveDoc);
   }, [liveDoc]);
@@ -385,7 +404,7 @@ export default function PatientMonitor() {
         />
       </div>
 
-      {/* ── Status Badge Panel ── */}
+      {/* 🔹🔹 Status Badge Panel (Tab-Scoped) 🔹🔹 */}
       <div className="bg-white dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
         <div className="flex items-center gap-3">
           {isDeviceOnline ? (
@@ -396,7 +415,7 @@ export default function PatientMonitor() {
               </span>
               Device Online
             </div>
-          ) : (
+          ) : hasActiveTelemetry ? (
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-rose-50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-xs font-semibold w-fit">
                 <span className="h-2 w-2 rounded-full bg-rose-500"></span>
@@ -406,17 +425,24 @@ export default function PatientMonitor() {
                 Showing Last Known Vitals
               </span>
             </div>
+          ) : (
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 text-xs font-semibold">
+              <span className="h-2 w-2 rounded-full bg-slate-400"></span>
+              Waiting for Telemetry Signal
+            </div>
           )}
         </div>
 
         <div className="text-xs text-slate-500 dark:text-slate-400 font-medium sm:text-right">
           {isDeviceOnline ? (
-            <span>Last Vitals Received: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{formattedTime}</strong></span>
-          ) : (
+            <span>Last Vitals Received: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{formattedActiveTime}</strong></span>
+          ) : hasActiveTelemetry ? (
             <div className="flex flex-col gap-0.5 sm:items-end">
-              <span>Last Telemetry: <strong className="text-rose-600 dark:text-rose-400 font-semibold">{relativeAge(lastUpdate)}</strong></span>
-              <span className="text-[10px] text-slate-400">({formattedTime})</span>
+              <span>Last Telemetry: <strong className="text-rose-600 dark:text-rose-400 font-semibold">{relativeAge(activeLastTelemetry)}</strong></span>
+              <span className="text-[10px] text-slate-400">({formattedActiveTime})</span>
             </div>
+          ) : (
+            <span className="text-slate-400">No telemetry records received yet for this sensor</span>
           )}
         </div>
       </div>
@@ -529,14 +555,15 @@ export default function PatientMonitor() {
           </div>
           <div className="grid grid-cols-1 gap-6">
             <DeviceCard
-              deviceId={liveDoc.devices?.BM?.device_id || liveDoc.device_id || ""}
-              firmware={liveDoc.devices?.BM?.firmware_version || liveDoc.firmware || ""}
+              deviceId={assignedDevices.BM?.device_id || "BM-NEW-1"}
+              firmware={assignedDevices.BM?.device?.firmware || assignedDevices.BM?.firmware_version || ""}
+              hardware={assignedDevices.BM?.device?.hardware || ""}
               deviceType="BM"
-              bs={liveDoc.bs ?? 0}
-              bl={liveDoc.bl ?? 0}
-              highLoad={liveDoc.high_load ?? false}
-              status={liveDoc.status ?? ""}
-              schema={liveDoc.schema ?? ""}
+              battery={assignedDevices.BM?.device?.battery_pct ?? assignedDevices.BM?.battery_pct ?? null}
+              bl={assignedDevices.BM?.bl ?? 0}
+              highLoad={false}
+              status={assignedDevices.BM?.source === "empty" ? "Awaiting Signal" : (assignedDevices.BM?.is_online ? "Operational" : "Offline")}
+              schema={assignedDevices.BM?.metadata?.schema || assignedDevices.BM?.schema || "oltmed-unified-telemetry"}
             />
           </div>
         </>
@@ -544,9 +571,18 @@ export default function PatientMonitor() {
 
       {/* ── Footer ── */}
       <FooterBar
-        lastUpdate={lastUpdate}
-        isoTimestamp={liveDoc.iso_timestamp ?? liveDoc.iso ?? ""}
-        eventId={liveDoc.event_id ?? ""}
+        lastUpdate={
+          activeTelemetry?.timestamps?.iso_timestamp || activeTelemetry?.iso_timestamp
+            ? new Date(activeTelemetry.timestamps?.iso_timestamp || activeTelemetry.iso_timestamp)
+            : lastUpdate // Fallback to global lastUpdate if active device has no timestamp yet
+        }
+        isoTimestamp={
+          activeTelemetry?.timestamps?.iso_timestamp || 
+          activeTelemetry?.iso_timestamp || 
+          activeTelemetry?.timestamp || 
+          ""
+        }
+        eventId={activeTelemetry?.event_id || liveDoc?.event_id || ""}
         connState={connState}
       />
     </div>

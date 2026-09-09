@@ -1,86 +1,62 @@
 import React, { useEffect, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Activity } from "lucide-react";
+import { MedicalWaveformRenderer } from "../utils/medicalWaveformRenderer";
 
-export default React.memo(function Spo2PlethChart({ waveHistory = [], isOnline = false, activeTab = "BM" }) {
+export default React.memo(function Spo2PlethChart({ liveDoc, activeTab }) {
   const canvasRef = useRef(null);
+  const rendererRef = useRef(null);
+  const resizeObserverRef = useRef(null);
 
+  const isOnline = liveDoc?.devices?.BM?.is_online ?? false;
+  const isProbeOff = liveDoc?.devices?.BM?.waveforms?.spo2?.probe_off ?? false;
+
+  // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!canvasRef.current) return;
 
-    // Handle high-DPI screens
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * window.devicePixelRatio;
-    canvas.height = rect.height * window.devicePixelRatio;
-    ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    rendererRef.current = new MedicalWaveformRenderer(canvasRef.current, {
+      sampleRate: 100,
+      color: "#06b6d4", // Medical Phosphor Cyan
+    });
 
-    const width = rect.width;
-    const height = rect.height;
+    resizeObserverRef.current = new ResizeObserver(() => {
+      rendererRef.current?.resize();
+    });
+    resizeObserverRef.current.observe(canvasRef.current);
 
-    // Clear canvas with dark slate background (safe color)
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, width, height);
+    rendererRef.current.start();
 
-    if (activeTab !== "BM" || waveHistory.length === 0) {
-      return;
+    return () => {
+      rendererRef.current?.stop();
+      resizeObserverRef.current?.disconnect();
+    };
+  }, []);
+
+  // 2. Tab-Gated Rendering
+  useEffect(() => {
+    if (activeTab === "BM") {
+      rendererRef.current?.start();
+    } else {
+      rendererRef.current?.stop();
     }
+  }, [activeTab]);
 
-    // Draw medical grid lines
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 0.5;
-    const gridSize = 20;
-    for (let x = 0; x < width; x += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
+  // 3. Data Ingestion & Probe-Off Handling
+  useEffect(() => {
+    if (!rendererRef.current || activeTab !== "BM") return;
+
+    const spo2Data = liveDoc?.devices?.BM?.waveforms?.spo2;
+    if (!spo2Data) return;
+
+    if (spo2Data.probe_off) {
+      rendererRef.current.renderLeadOffFrame(); // Reuses flatline logic
+    } else {
+      rendererRef.current.ingestBatch(spo2Data.samples, spo2Data.gaps || []);
     }
-    for (let y = 0; y < height; y += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
+  }, [liveDoc, activeTab]);
 
-    // Draw SpO2 wave (neon cyan/blue)
-    ctx.strokeStyle = "#06b6d4";
-    ctx.lineWidth = 2;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-
-    // Dynamic normalization
-    let min = Math.min(...waveHistory);
-    let max = Math.max(...waveHistory);
-    if (max === min) {
-      min -= 1;
-      max += 1;
-    }
-    const range = max - min;
-    const padding = height * 0.15;
-    const drawHeight = height - padding * 2;
-
-    const pointsToDraw = waveHistory;
-    const totalPoints = pointsToDraw.length;
-
-    ctx.beginPath();
-    for (let i = 0; i < totalPoints; i++) {
-      const x = (i / (totalPoints - 1 || 1)) * width;
-      const yVal = pointsToDraw[i];
-      const y = padding + drawHeight - ((yVal - min) / range) * drawHeight;
-
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.stroke();
-  }, [waveHistory, isOnline]);
-
-  if (activeTab !== "BM" || waveHistory.length === 0) {
+  if (activeTab !== "BM") {
     return null;
   }
 
@@ -91,20 +67,24 @@ export default React.memo(function Spo2PlethChart({ waveHistory = [], isOnline =
           <Activity className={`w-4 h-4 ${isOnline ? "text-cyan-400 animate-pulse" : "text-slate-500"}`} />
           Live SpO2 Plethysmograph [BM]
         </CardTitle>
-        <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${
-          isOnline 
-            ? "bg-cyan-500/10 text-cyan-400 border-cyan-500/20" 
-            : "bg-rose-500/10 text-rose-400 border-rose-500/20"
-        }`}>
-          {isOnline ? "Real-time" : "Offline"}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] font-mono text-slate-500">25 mm/s · 100 Hz</span>
+          <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${isOnline ? "bg-cyan-500/10 text-cyan-400 border-cyan-500/20" : "bg-rose-500/10 text-rose-400 border-rose-500/20"}`}>
+            {isOnline ? "Real-time" : "Offline"}
+          </span>
+        </div>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent className="p-0 relative">
         <canvas
           ref={canvasRef}
-          className="w-full h-40 display-block"
+          className="w-full block"
           style={{ width: "100%", height: "160px" }}
         />
+        {isProbeOff && (
+          <div className="absolute top-2 left-1/2 -translate-x-1/2 text-xs font-mono text-yellow-400 bg-black/70 px-3 py-1 rounded border border-yellow-500/30 animate-pulse">
+            ⚠ SPO2 PROBE OFF
+          </div>
+        )}
       </CardContent>
     </Card>
   );
