@@ -493,6 +493,6 @@ class UnifiedBerryTelemetryPayload(BaseModel):
 
 
 class IngestionPayload(BaseModel):
-    device_serial: str
-    collection: str
+    device_serial: Optional[str] = None  # Changed from str
+    collection: Optional[str] = None     # Changed from str
     payload: dict

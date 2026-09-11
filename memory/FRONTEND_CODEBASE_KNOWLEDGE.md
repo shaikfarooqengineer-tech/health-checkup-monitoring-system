@@ -428,3 +428,10 @@ A future `devices.sleep_monitor` and `devices.BM` key will appear additively on 
 - **Clinical Empty State Protection**: Refactored VitalsGrid.jsx to introduce a hasNews2Data guard. When 
 ews2_score is missing or null, the UI now renders a neutral slate "Awaiting Data" badge and "Awaiting clinical data..." sublabel, eliminating false "Normal" clinical reassurance.
 - **v2.0.0 Schema Alignment**: Updated NEWS2 and HRV data extraction in VitalsGrid.jsx to explicitly check nested v2.0.0 paths (	elemetry?.clinical?.news2?.total_score and 	elemetry?.clinical?.hrv?.label), ensuring accurate rendering of the new analytics payload structure.
+
+## Phase 13 Execution: Schema Shock Absorber & Flattened BM UI Contract
+- **In-Place Shock Absorber (useTelemetryProcessor.js)**: Implemented a defensive data normalizer in processDoc that flattens the strictly nested v2.0.0 BM telemetry into a flat, predictable dictionary for the React components. This decouples the UI from any future backend schema changes.
+- **Waveform Accumulation**: Moved ecg_wave_batch and spo2_wave_batch extraction directly into processDoc, leveraging the flattened schema to correctly slice and populate ecgWaveHistory and spo2WaveHistory.
+- **Analytics Delay Support**: The alert derivation loop now explicitly checks has_analytics before evaluating 
+ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggered prematurely during the 2-minute AI processing delay.
+- **DeviceCard Hardware Metadata (DeviceCard.jsx)**: Added support for new metadata fields (attery percentage instead of categorical state, and hardware version) specifically for Berry devices, with graceful fallbacks for legacy sleep monitors.

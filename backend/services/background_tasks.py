@@ -115,7 +115,7 @@ async def valkey_telemetry_subscriber():
     """
     AWS-SCALABLE: Uses an isolated Valkey client for Pub/Sub wire listening, 
     and the global valkey_manager.client for ultra-fast distributed caching.
-    Includes memory caching for `/dashboard` hydration and robust retry-sentinel looping.
+    Includes MQTT Envelope Unwrapping to handle stringified inner payloads.
     """
     logger.info("Starting Valkey Telemetry Subscriber...")
     channel = os.environ.get("VALKEY_CHANNEL", "hospital.telemetry.events")
@@ -147,32 +147,54 @@ async def valkey_telemetry_subscriber():
             async for message in pubsub.listen():
                 if message["type"] == "message":
                     try:
-                        payload = json.loads(message["data"])
+                        # 1. Parse the outer MQTT envelope
+                        envelope = json.loads(message["data"])
                         
-                        # 1. DEFENSIVE DEVICE SERIAL EXTRACTION (Matches Phase 3 Ingest)
+                        # 2. MQTT ENVELOPE UNWRAPPING & INNER JSON PARSING
+                        if isinstance(envelope, dict) and "payload" in envelope and ("qos" in envelope or "retain" in envelope):
+                            inner_payload_str = envelope.get("payload")
+                            
+                            if isinstance(inner_payload_str, str):
+                                try:
+                                    payload = json.loads(inner_payload_str)
+                                except json.JSONDecodeError:
+                                    logger.warning("Failed to parse inner payload string, using envelope as fallback.")
+                                    payload = envelope
+                            else:
+                                payload = inner_payload_str
+                                
+                            mqtt_topic = envelope.get("topic", "")
+                            topic_parts = mqtt_topic.split("/")
+                            topic_device_serial = topic_parts[1] if len(topic_parts) >= 2 else None
+                        else:
+                            payload = envelope
+                            topic_device_serial = None
+
+                        # 3. DEFENSIVE DEVICE SERIAL EXTRACTION CHAIN
                         device_serial = (
-                            payload.get("device", {}).get("device_id") 
-                            or payload.get("device_id") 
-                            or payload.get("client_id") # Legacy fallback
+                            payload.get("device", {}).get("device_id") or
+                            payload.get("device_id") or
+                            topic_device_serial or  
+                            payload.get("client_id") 
                         )
                         
                         if not device_serial:
-                            logger.warning("Pub/Sub message missing device_serial, skipping.")
+                            logger.warning("Pub/Sub message missing device_serial, skipping. Payload keys: %s", list(payload.keys()))
                             continue
 
-                        # 2. DUAL-TOPIC NAMESPACE ROUTING
+                        # 4. DUAL-TOPIC NAMESPACE ROUTING
                         topic = payload.get("topic")
+                        device_type = payload.get("device", {}).get("device_type") or payload.get("device_type")
                         
                         if topic == "analytics":
                             cache_key = f"telemetry:berry-analytics:{device_serial}"
-                        elif topic == "berry-vitals" or payload.get("device_type") == "BM":
+                        elif topic == "berry-vitals" or device_type == "BM":
                             cache_key = f"telemetry:berry-vitals:{device_serial}"
                         else:
-                            # Legacy non-contact sensor routing
                             raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
                             cache_key = f"telemetry:{raw_event_type}:{device_serial}"
 
-                        # 3. CACHE WRITE & WEBSOCKET BROADCAST
+                        # 5. CACHE WRITE
                         if valkey_manager.client:
                             try:
                                 await valkey_manager.client.setex(cache_key, 3600, json.dumps(payload))
@@ -180,16 +202,14 @@ async def valkey_telemetry_subscriber():
                                 logger.debug(f"Failed to cache payload in Valkey RAM: {ce}")
                             
                         # ─── ENTERPRISE DISTRIBUTED CACHE LOOKUP ───
-                        cache_key = f"route:{device_serial}"
+                        route_cache_key = f"route:{device_serial}"
                         routing_info = None
                         
-                        # 1. Ask Valkey Global Client for the routing map (Ultra-fast, shared across AWS)
                         if valkey_manager.client:
-                            cached_route_str = await valkey_manager.client.get(cache_key)
+                            cached_route_str = await valkey_manager.client.get(route_cache_key)
                             if cached_route_str:
                                 routing_info = json.loads(cached_route_str)
                         
-                        # 2. Cache Miss: Query MongoDB ONCE using the resolved true unique hardware serial
                         if not routing_info and db is not None:
                             device_doc = await db.devices.find_one(
                                 {"device_serial": device_serial}, 
@@ -201,25 +221,21 @@ async def valkey_telemetry_subscriber():
                                     "patient_id": device_doc["assigned_patient_id"],
                                     "device_type": device_doc.get("device_type", "sleep_monitor")
                                 }
-                                # 3. Save to Valkey with a Time-To-Live (TTL) of 24 hours
                                 if valkey_manager.client:
                                     await valkey_manager.client.set(
-                                        cache_key, 
+                                        route_cache_key, 
                                         json.dumps(routing_info), 
                                         ex=86400 
                                     )
                         
-                        # 4. Route instantly to WebSocket memory
+                        # 6. Route instantly to WebSocket memory
                         if routing_info:
                             patient_id = routing_info["patient_id"]
-                            
-                            # Fetch the completely normalized, mapped, and epoch-injected state
                             resolved_payload = await resolve_telemetry(patient_id)
-                            
-                            # Publish the fully integrated UI-ready document instead of the raw MQTT tuple
                             await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved_payload))
+                            
                     except Exception as e:
-                        logger.error(f"Error processing Valkey message payload: {e}")
+                        logger.error(f"Error processing Valkey message payload: {e}", exc_info=True)
                         
         except TimeoutError:
             # Idle channels trigger timeout in python drivers. Loop back to prevent listener death.

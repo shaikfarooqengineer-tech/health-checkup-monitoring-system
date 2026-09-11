@@ -81,10 +81,11 @@ async def resolve_telemetry(patient_id: str) -> dict:
     if sleep_monitor_resolved:
         flat = dict(sleep_monitor_resolved)
     else:
-        # Dynamic fallback: derives is_online across assigned devices for BM-only patients
+        # Dynamic fallback: derives is_online and source across assigned devices for BM-only patients
         any_online = any(d.get("is_online", False) for d in resolved_by_type.values())
+        any_live = any(d.get("source") == "live" for d in resolved_by_type.values())
         flat = {
-            "source": "empty",
+            "source": "live" if any_live else "empty",
             "no_device": False,
             "reason": "No sleep_monitor telemetry received yet",
             "is_online": any_online,
@@ -273,62 +274,76 @@ async def _resolve_sleep_monitor_device(device: dict) -> dict:
 
 
 async def _resolve_berry_device(device: dict) -> dict:
-    """Helper resolving single-schema Berry telemetry from Valkey or berry-vitals Mongo collection."""
+    """
+    Helper resolving dual-topic Berry telemetry from Valkey (MGET) or MongoDB fallback.
+    Fuses Topic A (berry-vitals) and Topic B (analytics) into a unified state envelope.
+    """
     serial = device["device_serial"]
-    doc = None
+    vitals_doc = None
+    analytics_doc = None
 
-    # 1. Valkey Read
+    # 1. OPTIMIZATION: Ultra-fast RAM MGET for both topics
     if valkey_manager.client:
         try:
-            cached = await valkey_manager.client.get(f"telemetry:berry-vitals:{serial}")
-            if cached:
-                doc = json.loads(cached)
+            keys = [
+                f"telemetry:berry-vitals:{serial}",
+                f"telemetry:berry-analytics:{serial}"
+            ]
+            cached_vals = await valkey_manager.client.mget(keys)
+            if cached_vals[0]: vitals_doc = json.loads(cached_vals[0])
+            if cached_vals[1]: analytics_doc = json.loads(cached_vals[1])
         except Exception as e:
             logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
 
-    # 2. Mongo Fallback
-    if not doc:
-        doc = await telemetry_db["berry-vitals"].find_one(
-            {"device_id": serial}, sort=[("timestamps.epoch", -1), ("ts", -1)], projection={"_id": 0}
+    # 2. OPTIMIZATION: Run concurrent MongoDB Fallback Queries if Cache is completely empty
+    if not vitals_doc and not analytics_doc:
+        vitals_task = telemetry_db["berry-vitals"].find_one(
+            {"device_id": serial}, sort=[("timestamps.epoch", -1)], projection={"_id": 0}
         )
+        analytics_task = telemetry_db["berry-analytics"].find_one(
+            {"device_id": serial}, sort=[("timestamps.epoch", -1)], projection={"_id": 0}
+        )
+        vitals_doc, analytics_doc = await asyncio.gather(vitals_task, analytics_task)
 
-    # Trigger safe early return overlay if no telemetry frames exist across any collection
-    if not doc:
+    # 3. Empty state (Explicitly nullify timestamps to prevent sleep_monitor leakage)
+    if not vitals_doc and not analytics_doc:
         return {
             "device_id": serial,
             "device_type": "BM",
             "source": "empty",
             "is_online": False,
             "reason": "No telemetry received yet",
-            "timestamps": None,
-            "epoch": 0
+            "epoch": 0,
+            "timestamps": {"iso_timestamp": None, "epoch": None},
+            "iso_timestamp": None,
         }
 
-    vitals_epoch = int(doc.get("timestamps", {}).get("epoch", 0)) if doc else 0
-    if vitals_epoch == 0 and doc:
-        vitals_epoch = int(doc.get("epoch", 0))
-
+    # 4. Epoch Extraction from NESTED timestamps
+    vitals_epoch = int(vitals_doc.get("timestamps", {}).get("epoch", 0)) if vitals_doc else 0
+    analytics_epoch = int(analytics_doc.get("timestamps", {}).get("epoch", 0)) if analytics_doc else 0
+    
+    max_epoch = max(vitals_epoch, analytics_epoch)
     current_epoch = int(datetime.now(timezone.utc).timestamp())
-    is_online = (current_epoch - vitals_epoch) < 60 if vitals_epoch > 0 else False
+    is_online = (current_epoch - max_epoch) < 60 if max_epoch > 0 else False
 
-    fused_bm_state = {
+    # 5. Fused Dictionary (Strictly nested v2.0.0 contract)
+    return {
         "device_id": serial,
         "device_type": "BM",
         "is_online": is_online,
         "source": "live",
-        "epoch": vitals_epoch,
-        "device": doc.get("device", {}),
-        "patient": doc.get("patient", {}),
-        "timestamps": doc.get("timestamps", {}),
-        "signal_quality": doc.get("signal_quality", {}),
-        "vitals": doc.get("vitals", {}),
-        "waveforms": doc.get("waveforms", {}),
-        "clinical": doc.get("clinical", {}),
-        "triggers_alarms": doc.get("triggers_alarms", {}),
-        "metadata": doc.get("metadata", {})
+        "epoch": max_epoch,
+        "iso_timestamp": (vitals_doc or analytics_doc or {}).get("timestamps", {}).get("iso_timestamp"),
+        "device": (vitals_doc or analytics_doc or {}).get("device", {}),
+        "patient": (vitals_doc or analytics_doc or {}).get("patient", {}),
+        "timestamps": (vitals_doc or analytics_doc or {}).get("timestamps", {}),
+        "signal_quality": vitals_doc.get("signal_quality", {}) if vitals_doc else {},
+        "vitals": vitals_doc.get("vitals", {}) if vitals_doc else {},
+        "waveforms": vitals_doc.get("waveforms", {}) if vitals_doc else {},
+        "clinical": analytics_doc.get("clinical", {}) if analytics_doc else {},
+        "triggers_alarms": analytics_doc.get("triggers_alarms", {}) if analytics_doc else {},
+        "metadata": (vitals_doc or analytics_doc or {}).get("metadata", {}),
     }
-
-    return fused_bm_state
 
 
 def validate_device_available(device_doc: dict):

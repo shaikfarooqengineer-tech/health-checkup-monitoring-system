@@ -404,7 +404,7 @@ export default function PatientMonitor() {
         />
       </div>
 
-      {/* 🔹🔹 Status Badge Panel (Tab-Scoped) 🔹🔹 */}
+      {/* ── Status Badge Panel (Tab-Scoped) ── */}
       <div className="bg-white dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
         <div className="flex items-center gap-3">
           {isDeviceOnline ? (
@@ -421,9 +421,7 @@ export default function PatientMonitor() {
                 <span className="h-2 w-2 rounded-full bg-rose-500"></span>
                 Device Offline
               </div>
-              <span className="text-xs text-rose-500 dark:text-rose-400 font-medium">
-                Showing Last Known Vitals
-              </span>
+              <span className="text-xs text-rose-500 dark:text-rose-400 font-medium">Showing Last Known Vitals</span>
             </div>
           ) : (
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 text-xs font-semibold">
@@ -432,7 +430,6 @@ export default function PatientMonitor() {
             </div>
           )}
         </div>
-
         <div className="text-xs text-slate-500 dark:text-slate-400 font-medium sm:text-right">
           {isDeviceOnline ? (
             <span>Last Vitals Received: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{formattedActiveTime}</strong></span>
@@ -547,8 +544,8 @@ export default function PatientMonitor() {
             devices={liveDoc.devices}
           />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <EcgWaveformPanel waveHistory={ecgWaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
-            <Spo2PlethChart waveHistory={spo2WaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
+            <EcgWaveformPanel liveDoc={liveDoc} waveHistory={ecgWaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
+            <Spo2PlethChart liveDoc={liveDoc} waveHistory={spo2WaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
           </div>
           <div className="grid grid-cols-1 gap-6">
             <AlertPanel alertLog={alertLog} />
@@ -556,14 +553,14 @@ export default function PatientMonitor() {
           <div className="grid grid-cols-1 gap-6">
             <DeviceCard
               deviceId={assignedDevices.BM?.device_id || "BM-NEW-1"}
-              firmware={assignedDevices.BM?.device?.firmware || assignedDevices.BM?.firmware_version || ""}
-              hardware={assignedDevices.BM?.device?.hardware || ""}
+              firmware={assignedDevices.BM?.firmware || "—"}
+              hardware={assignedDevices.BM?.hardware || ""}
               deviceType="BM"
-              battery={assignedDevices.BM?.device?.battery_pct ?? assignedDevices.BM?.battery_pct ?? null}
+              battery={assignedDevices.BM?.battery_pct ?? null}
               bl={assignedDevices.BM?.bl ?? 0}
               highLoad={false}
               status={assignedDevices.BM?.source === "empty" ? "Awaiting Signal" : (assignedDevices.BM?.is_online ? "Operational" : "Offline")}
-              schema={assignedDevices.BM?.metadata?.schema || assignedDevices.BM?.schema || "oltmed-unified-telemetry"}
+              schema={assignedDevices.BM?.metadata?.schema || "oltmed-unified-telemetry"}
             />
           </div>
         </>

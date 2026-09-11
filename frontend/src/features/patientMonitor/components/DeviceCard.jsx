@@ -17,12 +17,17 @@ const DeviceCard = React.memo(function DeviceCard({
   highLoad,
   status,
   schema,
+  battery,  // NEW: 0-100 integer for BM
+  hardware, // NEW: Hardware version string for BM
 }) {
   const rows = [
     { label: "Device ID",      value: deviceId ?? "—" },
     { label: "Firmware",       value: firmware ?? "—" },
     { label: "Device Type",    value: deviceType ?? "—" },
-    { label: "Battery/Signal", value: bs === 0 ? "Good" : `Weak (${bs ?? "—"})` },
+    // Conditionally add Hardware row if provided (BM only)
+    ...(hardware ? [{ label: "Hardware", value: hardware }] : []),
+    // Clean Battery logic: Prefer v2.0.0 'battery' %, fallback to legacy 'bs'
+    { label: "Battery",        value: battery != null ? `${battery}%` : (bs != null ? `${bs}%` : "—") },
     { label: "Status",         value: status ?? "Operational" },
     { label: "Schema",         value: schema ?? "—" },
   ];

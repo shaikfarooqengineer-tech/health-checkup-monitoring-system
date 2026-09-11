@@ -1057,3 +1057,23 @@ No functional code was modified as part of this audit.
 - **Frontend Scoped Timestamps**: Introduced ctiveLastTelemetry and hasActiveTelemetry memos in PatientMonitor.js to derive the "Last Telemetry" timestamp exclusively from the active tab's device object (ssignedDevices.BM or ssignedDevices.sleep_monitor). This prevents the sleep monitor's historical timestamp from bleeding into the Berry Wearable tab's status badge.
 - **DeviceCard Isolation**: Updated DeviceCard props on the BM tab to read strictly from ssignedDevices.BM.device (e.g., attery_pct, hardware, irmware), completely decoupling it from root-level liveDoc legacy fields.
 - **Empty State Gracefulness**: Verified that VitalsGrid.jsx defensive fallbacks (?? "") naturally handle source: "empty" payloads without crashing or displaying stale non-contact data.
+
+## Phase 12 Execution: MQTT Envelope Unwrapping, Waveform Stripping & Dual-Topic Fusion
+- **HTTP Ingestion Unwrapping (
+outers/telemetry.py)**: Implemented MQTT Envelope Unwrapping at the top of ingest_telemetry. Detects {payload, qos, retain} wrappers, parses the stringified inner JSON, and extracts device_serial from the MQTT topic path if missing at the root.
+- **Waveform Stripping & TTL**: Added logic to pop("waveforms") from erry-vitals payloads before MongoDB insertion to prevent document bloat. Stripped waveforms are concurrently inserted into 	elemetry_db["berry-waveforms"] with a native _ttl_at datetime field to satisfy the 24-hour MongoDB TTL index.
+- **Dual-Topic Pub/Sub Routing (services/background_tasks.py)**: Consolidated MQTT unwrapping and stringified JSON parsing in alkey_telemetry_subscriber. Routes 	opic: "analytics" to 	elemetry:berry-analytics:{serial} and 	opic: "berry-vitals" to 	elemetry:berry-vitals:{serial}.
+- **Resolver Fusion & Collection Fix (services/telemetry_service.py)**: Rewrote _resolve_berry_device to perform a dual-key Valkey MGET for both vitals and analytics. MongoDB fallback now correctly targets 	elemetry_db["berry-vitals"] and 	elemetry_db["berry-analytics"] using the 	imestamps.epoch sort path.
+- **Timestamp Leakage Prevention**: The Berry resolver now explicitly returns {"timestamps": {"iso_timestamp": None, "epoch": None}, "iso_timestamp": None} in the source: "empty" state, permanently preventing the frontend from accidentally displaying the sleep_monitor's historical timestamp on the BM tab.
+
+## Phase 13 Execution: Schema Shock Absorber & Flattened BM UI Contract
+- **In-Place Shock Absorber (useTelemetryProcessor.js)**: Implemented a defensive data normalizer in processDoc that flattens the strictly nested v2.0.0 BM telemetry into a flat, predictable dictionary for the React components. This decouples the UI from any future backend schema changes.
+- **Waveform Accumulation**: Moved ecg_wave_batch and spo2_wave_batch extraction directly into processDoc, leveraging the flattened schema to correctly slice and populate ecgWaveHistory and spo2WaveHistory.
+- **Analytics Delay Support**: The alert derivation loop now explicitly checks has_analytics before evaluating 
+ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggered prematurely during the 2-minute AI processing delay.
+- **DeviceCard Hardware Metadata (DeviceCard.jsx)**: Added support for new metadata fields (attery percentage instead of categorical state, and hardware version) specifically for Berry devices, with graceful fallbacks for legacy sleep monitors.
+
+## Phase 14 Execution: v2.0.0 Telemetry Pipeline Debugging & Resolution
+- **Nested `device_type` Extraction**: Updated `ingest_telemetry` and `valkey_telemetry_subscriber` to defensively extract `device_type` via `payload.get("device", {}).get("device_type") or payload.get("device_type")`. This ensures correct Valkey cache namespace routing (`telemetry:berry-vitals:`) regardless of whether the payload is flat or nested.
+- **Dynamic `source` Resolution for BM-Only Patients**: Refactored `resolve_telemetry` in `telemetry_service.py` to dynamically evaluate `any_live = any(d.get("source") == "live" for d in resolved_by_type.values())`. This prevents the unified `flat["source"]` from being hardcoded to `"empty"` for patients who only have a Berry Wearable (BM) device assigned, ensuring the frontend `useTelemetryProcessor` correctly accepts and renders the live stream.
+- **Verified Clinical Staleness Behavior**: Confirmed that the 60-second heartbeat logic correctly flags payloads with historical timestamps (e.g., >60s old) as `is_online: false`, triggering the frontend's "Device Offline / Showing Last Known Vitals" UI state, which is the required safe clinical behavior.

@@ -68,23 +68,24 @@ const BerryDeviceSchema = z.object({
   device_type: z.literal("BM").optional(),
   is_online: z.boolean().optional(),
   source: z.string().optional(),
-  epoch: z.number().optional(), // Kept for internal epoch-guard math
-  
-  // STRICT NESTED V2.0.0 SUB-TREES
+  epoch: z.number().optional(),
+  iso_timestamp: z.string().nullable().optional(),
   device: z.any().optional(),
   patient: z.any().optional(),
   timestamps: z.any().optional(),
   signal_quality: z.any().optional(),
-  vitals: VitalsMetricsSchema.optional(),
-  waveforms: z.object({
-    ecg: WaveformChannelSchema.optional(),
-    spo2: WaveformChannelSchema.optional(),
-  }).optional(),
-  clinical: ClinicalDataSchema.optional(),
+  vitals: z.any().optional(),
+  waveforms: z.any().optional(),
+  clinical: z.any().optional(),
   triggers_alarms: z.any().optional(),
   metadata: z.any().optional(),
+  hr: z.number().nullable().optional(),
+  rr: z.number().nullable().optional(),
+  spo2: z.number().nullable().optional(),
+  sys: z.number().nullable().optional(),
+  dia: z.number().nullable().optional(),
+  temp: z.number().nullable().optional(),
 }).passthrough();
-
 const SleepMonitorDeviceSchema = z.object({
   device_id: z.string().optional(),
   device_type: z.string().optional(),

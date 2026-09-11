@@ -38,6 +38,32 @@ async def ingest_telemetry(data: IngestionPayload):
     if db is None or telemetry_db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
+    # ── 0. MQTT ENVELOPE UNWRAPPING (Schema Shock Absorber) ──
+    raw_payload = data.payload
+    if isinstance(raw_payload, dict) and "payload" in raw_payload and ("qos" in raw_payload or "retain" in raw_payload):
+        inner = raw_payload.get("payload")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except json.JSONDecodeError:
+                inner = raw_payload
+        
+        # Extract device_serial from MQTT topic if missing at root
+        if not data.device_serial:
+            mqtt_topic = inner.get("topic", "")
+            parts = mqtt_topic.split("/")
+            if len(parts) >= 2:
+                data.device_serial = parts[1]
+                
+        # Extract collection/event_type if missing
+        if not data.collection:
+            data.collection = inner.get("event_type") or "berry-vitals"
+            
+        data.payload = inner
+
+    if not data.device_serial:
+        raise HTTPException(status_code=400, detail="device_serial could not be resolved from payload")
+
     device = await db.devices.find_one(
         {"device_serial": data.device_serial},
         {"_id": 0, "assigned_patient_id": 1, "device_type": 1}
@@ -49,17 +75,17 @@ async def ingest_telemetry(data: IngestionPayload):
     server_ts = datetime.now(timezone.utc).isoformat()
     data.payload["server_ts"] = server_ts
 
-    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION (v2.0.0 Dual-Topic Aware)
+    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION (v2.0.0 Dual-Topic)
     topic = data.payload.get("topic")
+    nested_device_type = data.payload.get("device", {}).get("device_type") or data.payload.get("device_type")
     
     if topic == "analytics":
         target_collection = "berry-analytics"
         cache_event_type = "berry-analytics"
-    elif topic == "berry-vitals" or device_type == "BM" or data.collection == "berry-vitals":
+    elif topic == "berry-vitals" or device_type == "BM" or nested_device_type == "BM" or data.collection == "berry-vitals":
         target_collection = "berry-vitals"
         cache_event_type = "berry-vitals"
     else:
-        # Legacy non-contact sensor routing
         allowed_collections = ["vitals", "sleep", "alerts"]
         target_collection = data.collection if data.collection in allowed_collections else "vitals"
         cache_event_type = data.payload.get("event_type") or data.payload.get("schema") or target_collection
@@ -68,11 +94,7 @@ async def ingest_telemetry(data: IngestionPayload):
     if valkey_manager.client:
         try:
             cache_key = f"telemetry:{cache_event_type}:{data.device_serial}"
-            await valkey_manager.client.setex(
-                cache_key,
-                3600,
-                json.dumps(data.payload)
-            )
+            await valkey_manager.client.setex(cache_key, 3600, json.dumps(data.payload))
         except Exception as e:
             logger.warning(f"Failed to cache ingest payload to Valkey: {e}")
 
@@ -83,38 +105,26 @@ async def ingest_telemetry(data: IngestionPayload):
 
     # 4. PERSIST TO DEDICATED MONGO COLLECTION (WITH WAVEFORM STRIPPING)
     if target_collection == "berry-vitals":
-        # Shallow copy is sufficient since we only pop the top-level 'waveforms' key
         vitals_doc = data.payload.copy()
         waveform_data = vitals_doc.pop("waveforms", None)
         
-        # Prepare tasks for concurrent background execution
         tasks = [telemetry_db["berry-vitals"].insert_one(vitals_doc)]
         
         if waveform_data:
-            # Extract epoch for waveform document (defensive fallback for nested/flat epochs)
-            epoch_val = (
-                vitals_doc.get("timestamps", {}).get("epoch") 
-                or vitals_doc.get("epoch") 
-                or 0
-            )
+            epoch_val = vitals_doc.get("timestamps", {}).get("epoch") or vitals_doc.get("epoch") or 0
             waveform_doc = {
                 "device_id": data.device_serial,
                 "epoch": epoch_val,
-                # CRITICAL: Native datetime object required for MongoDB TTL index to function
-                "_ttl_at": datetime.now(timezone.utc),  
+                "_ttl_at": datetime.now(timezone.utc),  # Native datetime for MongoDB TTL
                 "waveforms": waveform_data
             }
             tasks.append(telemetry_db["berry-waveforms"].insert_one(waveform_doc))
             
-        # Execute both inserts concurrently in the background
         asyncio.create_task(asyncio.gather(*tasks))
         
     elif target_collection == "berry-analytics":
-        # Analytics payloads do not contain waveforms, insert directly
         asyncio.create_task(telemetry_db["berry-analytics"].insert_one(data.payload))
-        
     else:
-        # Legacy non-contact routing
         asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
 
     # 5. ASYNC DEVICE LAST_SEEN TIMESTAMP UPDATE

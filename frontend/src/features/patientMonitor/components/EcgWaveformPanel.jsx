@@ -3,14 +3,15 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Activity } from "lucide-react";
 import { MedicalWaveformRenderer } from "../utils/medicalWaveformRenderer";
 
-export default React.memo(function EcgWaveformPanel({ liveDoc, activeTab }) {
+export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOnline: isOnlineProp, activeTab }) {
   const canvasRef = useRef(null);
   const rendererRef = useRef(null);
   const resizeObserverRef = useRef(null);
 
-  // Derive state directly from the nested v2.0.0 payload
-  const isOnline = liveDoc?.devices?.BM?.is_online ?? false;
-  const isLeadOff = liveDoc?.devices?.BM?.waveforms?.ecg?.lead_off ?? false;
+  // Derive state with props and nested v2.0.0 payload fallbacks
+  const isOnline = isOnlineProp ?? (liveDoc?.devices?.BM?.is_online ?? false);
+  const ecgData = liveDoc?.devices?.BM?.waveforms?.ecg;
+  const isLeadOff = ecgData?.lead_off ?? liveDoc?.devices?.BM?.lead_off ?? false;
 
   // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
@@ -49,15 +50,15 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, activeTab }) {
   useEffect(() => {
     if (!rendererRef.current || activeTab !== "BM") return;
 
-    const ecgData = liveDoc?.devices?.BM?.waveforms?.ecg;
-    if (!ecgData) return;
+    const samples = ecgData?.samples || liveDoc?.devices?.BM?.ecg_wave_batch || waveHistory;
+    if (!samples || !Array.isArray(samples) || samples.length === 0) return;
 
-    if (ecgData.lead_off) {
+    if (isLeadOff) {
       rendererRef.current.renderLeadOffFrame();
     } else {
-      rendererRef.current.ingestBatch(ecgData.samples, ecgData.gaps || []);
+      rendererRef.current.ingestBatch(samples, ecgData?.gaps || []);
     }
-  }, [liveDoc, activeTab]);
+  }, [liveDoc, waveHistory, activeTab, ecgData, isLeadOff]);
 
   // Strict Tab Gating: Zero DOM rendering if not on BM tab
   if (activeTab !== "BM") {

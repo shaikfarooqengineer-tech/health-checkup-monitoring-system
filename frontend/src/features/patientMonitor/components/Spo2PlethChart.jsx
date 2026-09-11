@@ -3,13 +3,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Activity } from "lucide-react";
 import { MedicalWaveformRenderer } from "../utils/medicalWaveformRenderer";
 
-export default React.memo(function Spo2PlethChart({ liveDoc, activeTab }) {
+export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnline: isOnlineProp, activeTab }) {
   const canvasRef = useRef(null);
   const rendererRef = useRef(null);
   const resizeObserverRef = useRef(null);
 
-  const isOnline = liveDoc?.devices?.BM?.is_online ?? false;
-  const isProbeOff = liveDoc?.devices?.BM?.waveforms?.spo2?.probe_off ?? false;
+  const isOnline = isOnlineProp ?? (liveDoc?.devices?.BM?.is_online ?? false);
+  const spo2Data = liveDoc?.devices?.BM?.waveforms?.spo2;
+  const isProbeOff = spo2Data?.probe_off ?? liveDoc?.devices?.BM?.probe_off ?? false;
 
   // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
@@ -46,15 +47,15 @@ export default React.memo(function Spo2PlethChart({ liveDoc, activeTab }) {
   useEffect(() => {
     if (!rendererRef.current || activeTab !== "BM") return;
 
-    const spo2Data = liveDoc?.devices?.BM?.waveforms?.spo2;
-    if (!spo2Data) return;
+    const samples = spo2Data?.samples || liveDoc?.devices?.BM?.spo2_wave_batch || waveHistory;
+    if (!samples || !Array.isArray(samples) || samples.length === 0) return;
 
-    if (spo2Data.probe_off) {
+    if (isProbeOff) {
       rendererRef.current.renderLeadOffFrame(); // Reuses flatline logic
     } else {
-      rendererRef.current.ingestBatch(spo2Data.samples, spo2Data.gaps || []);
+      rendererRef.current.ingestBatch(samples, spo2Data?.gaps || []);
     }
-  }, [liveDoc, activeTab]);
+  }, [liveDoc, waveHistory, activeTab, spo2Data, isProbeOff]);
 
   if (activeTab !== "BM") {
     return null;
