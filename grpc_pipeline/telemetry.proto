@@ -1,0 +1,113 @@
+syntax = "proto3";
+
+package telemetry;
+
+message DeviceContext {
+  string device_id = 1;
+  string firmware_version = 2;
+  int32 battery_pct = 3;
+}
+
+message PatientThresholds {
+  int32 hr_bradycardia = 1;
+  int32 hr_tachycardia = 2;
+  int32 hr_critical_brady = 3;
+  int32 hr_critical_tachy = 4;
+  int32 spo2_hypoxemia = 5;
+  int32 sbp_hypotension = 6;
+  int32 sbp_severe_htn = 7;
+}
+
+message PatientContext {
+  string patient_id = 1;
+  int32 age = 2;
+  PatientThresholds thresholds = 3;
+}
+
+message Timestamps {
+  double device_timestamp = 1;
+  double aggregator_timestamp = 2;
+}
+
+message DataFreshness {
+  float hr_age_sec = 1;
+  float rr_age_sec = 2;
+  float spo2_age_sec = 3;
+  float temp_age_sec = 4;
+  float bp_age_sec = 5;
+  float hrv_age_sec = 6;
+}
+
+message SignalQuality {
+  float ecg_sqi = 1;
+  float spo2_sqi = 2;
+  DataFreshness data_freshness = 3;
+}
+
+message Vitals {
+  int32 hr = 1;
+  int32 rr = 2;
+  int32 spo2 = 3;
+  float temp = 4;
+  int32 sys = 5;
+  int32 dia = 6;
+  int32 mean = 7;
+  float hrv = 8;
+}
+
+message GapInfo {
+  int32 gap_start = 1;
+  int32 gap_end = 2;
+}
+
+message WaveformBatch {
+  int32 sample_rate_hz = 1;
+  repeated int32 samples = 2;
+  int32 sequence_start = 3;
+  int32 sequence_end = 4;
+  repeated GapInfo gaps = 5;
+}
+
+message Waveforms {
+  WaveformBatch ecg = 1;
+  WaveformBatch spo2 = 2;
+}
+
+message ClinicalAnalytics {
+  string ri_state = 1;
+  string hr_status = 2;
+  string news2_score = 3;
+}
+
+message TriggersAndAlarms {
+  string alarm = 1;
+  repeated string triggers = 2;
+}
+
+message UnifiedTelemetry {
+  string event_id = 1;
+  int32 event_sequence = 2;
+  string schema_name = 3;
+  string schema_version = 4;
+  DeviceContext device = 10;
+  PatientContext patient = 11;
+  Timestamps timestamps = 12;
+  SignalQuality signal_quality = 13;
+  Vitals vitals = 14;
+  Waveforms waveforms = 15;
+  ClinicalAnalytics clinical = 16;
+  TriggersAndAlarms triggers_alarms = 17;
+}
+
+message StreamRequest {
+  UnifiedTelemetry unified = 1;
+}
+
+message StreamResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+service TelemetryService {
+  rpc StreamUnifiedTelemetry(stream StreamRequest) returns (StreamResponse);
+}

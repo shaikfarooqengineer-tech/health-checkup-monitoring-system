@@ -151,7 +151,9 @@ export default function Devices() {
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ patient_id: assignPatientId }),
+          body: JSON.stringify({ 
+            patient_id: assignPatientId
+          }),
         }
       );
       if (res.ok) {
@@ -162,7 +164,11 @@ export default function Devices() {
         setAssignPatientId("");
       } else {
         const err = await res.json().catch(() => ({ detail: "Assignment failed" }));
-        toast.error(err.detail ?? "Assignment failed");
+        if (res.status === 409) {
+          toast.error(err.detail || "Conflict: Patient already has a device of this type assigned.");
+        } else {
+          toast.error(err.detail ?? "Assignment failed");
+        }
       }
     } catch { toast.error("Network error"); }
     finally { setAssigningPatient(false); }
@@ -222,6 +228,7 @@ export default function Devices() {
   };
 
   // ─── Computed views ──────────────────────────────────────────────────────
+  const assignPatientDevice = devices.find(d => d.device_id === assignPatientDeviceId);
   const unassigned = devices.filter(d => !d.hospital_id);
   const inPool = devices.filter(d => d.hospital_id && !d.assigned_patient_id);
   const activeOnPat = devices.filter(d => d.assigned_patient_id);
@@ -401,12 +408,15 @@ export default function Devices() {
             </div>
             <div className="space-y-1">
               <Label htmlFor="reg-type">Device type</Label>
-              <Input
+              <select
                 id="reg-type"
-                placeholder="sleep_monitor"
+                className="flex h-10 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm ring-offset-white file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:ring-offset-slate-950 dark:placeholder:text-slate-400 dark:focus-visible:ring-slate-300"
                 value={regForm.device_type}
                 onChange={e => setRegForm(f => ({ ...f, device_type: e.target.value }))}
-              />
+              >
+                <option value="sleep_monitor">Sleep Monitor</option>
+                <option value="BM">Berry Monitor (BM)</option>
+              </select>
             </div>
             <div className="space-y-1">
               <Label htmlFor="reg-firmware">Firmware version</Label>
@@ -457,6 +467,20 @@ export default function Devices() {
         <DialogContent className="sm:max-w-sm">
           <DialogHeader><DialogTitle>Assign device to patient</DialogTitle></DialogHeader>
           <div className="space-y-4 pt-2">
+            {assignPatientDevice && (
+              <div className="text-xs text-slate-500 bg-slate-50 dark:bg-slate-950/50 p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1">
+                <div>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Device serial:</span>{" "}
+                  <code className="text-indigo-600 dark:text-indigo-400 font-semibold">{assignPatientDevice.device_serial}</code>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Device type:</span>{" "}
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    {assignPatientDevice.device_type === "BM" ? "Berry Monitor (BM)" : "Sleep Monitor"}
+                  </span>
+                </div>
+              </div>
+            )}
             <div className="space-y-1">
               <Label htmlFor="assign-pat-id">Patient ID</Label>
               <Input

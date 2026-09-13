@@ -61,8 +61,8 @@ export const CREATABLE_ROLES = {
 // ─── UI display metadata ─────────────────────────────────────────────────────
 export const ROLE_META = {
   [ROLES.SUPERADMIN]:     { label: "Superadmin",     badgeColor: "bg-purple-100 text-purple-800 border-purple-200" },
-  [ROLES.HOSPITAL_ADMIN]: { label: "Hospital admin",  badgeColor: "bg-teal-100   text-teal-800   border-teal-200"   },
-  [ROLES.STAFF]:          { label: "Staff",           badgeColor: "bg-blue-100   text-blue-800   border-blue-200"   },
+  [ROLES.HOSPITAL_ADMIN]: { label: "Hospital admin",  badgeColor: "bg-blue-100   text-teal-800   border-teal-200"   },
+  [ROLES.STAFF]:          { label: "Staff",           badgeColor: "bg-teal-100   text-blue-800   border-blue-200"   },
   [ROLES.PATIENT]:        { label: "Patient",         badgeColor: "bg-orange-100 text-orange-800 border-orange-200" },
 };
 

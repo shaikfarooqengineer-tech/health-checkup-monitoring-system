@@ -19,6 +19,8 @@ import {
   TEMP_FEVER,
 } from "../utils/docHelpers";
 
+const WAVE_MAX_POINTS = 300;
+
 // ─── Alert Derivation Config ────────────────────────────────────────────────
 
 const FLAG_ALERT_MAP = [
@@ -46,8 +48,13 @@ export function useTelemetryProcessor() {
   const [connectionDoc, setConnectionDoc]   = useState(null);
   const [hrHistory, setHrHistory]           = useState([]);
   const [rrHistory, setRrHistory]           = useState([]);
+  const [ecgWaveHistory, setEcgWaveHistory] = useState([]);
+  const [spo2WaveHistory, setSpo2WaveHistory] = useState([]);
+
   const [alertLog, setAlertLog]             = useState([]);
   const [lastUpdate, setLastUpdate]         = useState(null);
+
+  const WAVE_MAX_POINTS = 500; // Define max waveform history length
 
   // Ref for alert flag transition detection
   const flagStateRef = useRef({});
@@ -132,9 +139,50 @@ export function useTelemetryProcessor() {
     // Formulate a backwards-compatible time label for active charts
     const timeLabel = telemetryTime.toLocaleTimeString();
 
-    // ── Chart history accumulation (deduplicated) ───────────────────────
+    // ── IN-PLACE SCHEMA SHOCK ABSORBER (v2.0.0 Normalization) ──
+    // Flattens nested BM payload so downstream UI components never break.
+    if (newDoc.devices?.BM) {
+      const bm = newDoc.devices.BM;
+      const vitals = bm.vitals || {};
+      const clinical = bm.clinical || {};
+      const waveforms = bm.waveforms || {};
+      const device = bm.device || {};
+      const timestamps = bm.timestamps || {};
 
-    if (newDoc.hr != null) {
+      // 1. Flatten Vitals
+      bm.hr = vitals.hr ?? bm.hr;
+      bm.rr = vitals.rr ?? bm.rr;
+      bm.br = bm.rr; // Alias for legacy charts
+      bm.spo2 = vitals.spo2 ?? bm.spo2;
+      bm.temp = vitals.temp ?? bm.temp;
+      bm.sys = vitals.sys ?? bm.sys;
+      bm.dia = vitals.dia ?? bm.dia;
+      bm.mean_bp = vitals.mean_bp ?? bm.mean_bp;
+
+      // 2. Flatten Clinical (Handles 2-min AI delay)
+      bm.news2_score = clinical.news2?.total_score ?? bm.news2_score;
+      bm.news2_band = clinical.news2?.band ?? bm.news2_band;
+      bm.cardiac_risk_label = clinical.hrv?.label || clinical.fusion?.final_condition || bm.cardiac_risk_label;
+      bm.cardiac_risk_probability = clinical.hrv?.confidence ?? bm.cardiac_risk_probability;
+      bm.has_analytics = Boolean(clinical.news2 || clinical.hrv || clinical.fusion || bm.news2_score != null || bm.cardiac_risk_label != null);
+
+      // 3. Flatten Waveforms
+      bm.ecg_wave_batch = waveforms.ecg?.samples || bm.ecg_wave_batch;
+      bm.spo2_wave_batch = waveforms.spo2?.samples || bm.spo2_wave_batch;
+
+      // 4. Flatten Device Metadata & Timestamps
+      bm.battery_pct = device.battery_pct ?? bm.battery_pct;
+      bm.firmware = device.firmware ?? bm.firmware;
+      bm.hardware = device.hardware ?? bm.hardware;
+      bm.iso_timestamp = timestamps.iso_timestamp ?? bm.iso_timestamp;
+      bm.epoch = timestamps.epoch ?? bm.epoch;
+    }
+
+    // ── Chart history accumulation (Now uses flattened keys) ──
+    const hr = newDoc.hr ?? newDoc.devices?.BM?.hr;
+    const rr = newDoc.br ?? newDoc.rr ?? newDoc.devices?.BM?.rr;
+
+    if (hr != null) {
       setHrHistory(prev => {
         const isDuplicate = prev.some(item => 
           (item.epoch && item.epoch === newDoc.epoch) || 
@@ -145,7 +193,7 @@ export function useTelemetryProcessor() {
         const updated = [...prev, {
           timestamp: newDoc.iso_timestamp,
           epoch: newDoc.epoch,
-          value: newDoc.hr,
+          value: hr, // <-- Use extracted variable
           confidence: newDoc.heartbeat_confidence,
           time: timeLabel
         }];
@@ -153,7 +201,7 @@ export function useTelemetryProcessor() {
       });
     }
 
-    if (newDoc.br != null) {
+    if (rr != null) {
       setRrHistory(prev => {
         const isDuplicate = prev.some(item => 
           (item.epoch && item.epoch === newDoc.epoch) || 
@@ -164,12 +212,24 @@ export function useTelemetryProcessor() {
         const updated = [...prev, {
           timestamp: newDoc.iso_timestamp,
           epoch: newDoc.epoch,
-          value: newDoc.br,
+          value: rr, // <-- Use extracted variable
           confidence: newDoc.breath_confidence,
           time: timeLabel
         }];
         return updated.slice(-CHART_MAX_POINTS);
       });
+    }
+
+
+
+    // ── Waveform history (Supports nested v2.0.0 schema and flattened keys) ──
+    const ecgSamples = newDoc.devices?.BM?.waveforms?.ecg?.samples || newDoc.devices?.BM?.ecg_wave_batch;
+    if (ecgSamples && Array.isArray(ecgSamples)) {
+      setEcgWaveHistory(prev => [...prev, ...ecgSamples].slice(-WAVE_MAX_POINTS));
+    }
+    const spo2Samples = newDoc.devices?.BM?.waveforms?.spo2?.samples || newDoc.devices?.BM?.spo2_wave_batch;
+    if (spo2Samples && Array.isArray(spo2Samples)) {
+      setSpo2WaveHistory(prev => [...prev, ...spo2Samples].slice(-WAVE_MAX_POINTS));
     }
 
     // ── Alert derivation from flag transitions ───────────────────────────
@@ -191,6 +251,42 @@ export function useTelemetryProcessor() {
         });
       }
       prevFlags[field] = current;
+    }
+
+    // ── Alert derivation (Respects 2-minute AI delay) ──
+    const bmDevice = newDoc.devices?.BM;
+    const news2Score = bmDevice?.news2_score;
+    const news2Band = bmDevice?.news2_band;
+    const cardiacRiskLabel = bmDevice?.cardiac_risk_label;
+    const hasAnalytics = bmDevice?.has_analytics ?? (bmDevice && (news2Score != null || cardiacRiskLabel != null));
+
+    // ONLY trigger clinical alerts if the analytics payload has actually arrived
+    if (hasAnalytics && news2Score != null) {
+      if (prevFlags._news2_score !== news2Score) {
+        if (news2Score > 0) {
+          newAlerts.push({
+            id: `${newDoc.event_id || "alert"}_news2_${news2Score}`,
+            message: `Clinical Alert: NEWS2 Score is ${news2Score} (${news2Band || "Unknown"})`,
+            severity: news2Score >= 5 ? "HIGH" : (news2Score >= 3 ? "MEDIUM" : "LOW"),
+            time: isoTime,
+          });
+        }
+      }
+      prevFlags._news2_score = news2Score;
+    }
+
+    if (hasAnalytics && cardiacRiskLabel != null) {
+      if (prevFlags._cardiac_risk_label !== cardiacRiskLabel) {
+        if (cardiacRiskLabel !== "Normal Rhythm") {
+          newAlerts.push({
+            id: `${newDoc.event_id || "alert"}_cardiac_${cardiacRiskLabel}`,
+            message: `Cardiac Risk Alert: ${cardiacRiskLabel}`,
+            severity: "HIGH",
+            time: isoTime,
+          });
+        }
+      }
+      prevFlags._cardiac_risk_label = cardiacRiskLabel;
     }
 
     // al field alerts
@@ -256,6 +352,8 @@ export function useTelemetryProcessor() {
     connectionDoc,  // use for: UI state branching (no-device / waiting / live)
     hrHistory,
     rrHistory,
+    ecgWaveHistory,
+    spo2WaveHistory,
     alertLog,
     lastUpdate,
     processDoc,

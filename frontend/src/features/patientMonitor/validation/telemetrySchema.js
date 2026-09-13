@@ -12,6 +12,92 @@ import { z } from "zod";
  * Schema relaxed on event_id, device_type, and device_id to safely support
  * offline fallback/empty packets without discarding validation runs.
  */
+// ─── NEW: v2.0.0 Nested Sub-Schemas ───────────────────────────────────────
+const WaveformChannelSchema = z.object({
+  sample_rate_hz: z.number().optional(),
+  samples: z.array(z.union([z.number(), z.string()])).optional(), // Handles ADC ints or stringified numbers
+  sample_count: z.number().optional(),
+  sequence_start: z.number().optional(),
+  sequence_end: z.number().optional(),
+  gaps: z.array(z.any()).optional(),
+  batch_timestamp_ms: z.number().optional(),
+  freeze_threshold_ms: z.number().optional(),
+  gain: z.number().optional(),
+  units: z.string().optional(),
+  adc_resolution_bits: z.number().optional(),
+  lead_off: z.boolean().optional(),
+  probe_off: z.boolean().optional(),
+}).passthrough();
+
+const VitalsMetricsSchema = z.object({
+  hr: z.number().nullable().optional(),
+  rr: z.number().nullable().optional(),
+  spo2: z.number().nullable().optional(),
+  pulse_rate: z.number().nullable().optional(),
+  temp: z.number().nullable().optional(),
+  sys: z.number().nullable().optional(),
+  dia: z.number().nullable().optional(),
+  mean_bp: z.number().nullable().optional(),
+  cuff_pressure: z.number().nullable().optional(),
+}).passthrough();
+
+const ClinicalNews2Schema = z.object({
+  valid: z.boolean().optional(),
+  total_score: z.number().nullable().optional(),
+  band: z.string().nullable().optional(),
+  breakdown: z.any().optional(),
+}).passthrough();
+
+const ClinicalFusionSchema = z.object({
+  final_condition: z.string().nullable().optional(),
+  final_risk_level: z.string().nullable().optional(),
+  final_explanation: z.string().nullable().optional(),
+}).passthrough();
+
+const ClinicalDataSchema = z.object({
+  news2: ClinicalNews2Schema.optional(),
+  hrv: z.any().optional(), // Expand if strict typing is needed
+  fusion: ClinicalFusionSchema.optional(),
+  recovery_index: z.any().optional(),
+  hr_status: z.any().optional(),
+}).passthrough();
+
+// ─── UPDATED: BerryDeviceSchema (CLEAN BREAK ENFORCED) ────────────────────
+const BerryDeviceSchema = z.object({
+  device_id: z.string().optional(),
+  device_type: z.literal("BM").optional(),
+  is_online: z.boolean().optional(),
+  source: z.string().optional(),
+  epoch: z.number().optional(),
+  iso_timestamp: z.string().nullable().optional(),
+  device: z.any().optional(),
+  patient: z.any().optional(),
+  timestamps: z.any().optional(),
+  signal_quality: z.any().optional(),
+  vitals: z.any().optional(),
+  waveforms: z.any().optional(),
+  clinical: z.any().optional(),
+  triggers_alarms: z.any().optional(),
+  metadata: z.any().optional(),
+  hr: z.number().nullable().optional(),
+  rr: z.number().nullable().optional(),
+  spo2: z.number().nullable().optional(),
+  sys: z.number().nullable().optional(),
+  dia: z.number().nullable().optional(),
+  temp: z.number().nullable().optional(),
+}).passthrough();
+const SleepMonitorDeviceSchema = z.object({
+  device_id: z.string().optional(),
+  device_type: z.string().optional(),
+  is_online: z.boolean().optional(),
+  hr: z.number().nullable().optional(),
+  br: z.number().nullable().optional(),
+  sg: z.string().nullable().optional(),
+  qq: z.number().nullable().optional(),
+  fl: z.boolean().optional(),
+  fs: z.string().nullable().optional(),
+}).passthrough();
+
 export const TelemetrySchema = z.object({
   _id:                  z.any().optional(),
   event_id:             z.string().optional(), // 🌟 Made optional to support offline envelopes
@@ -71,6 +157,11 @@ export const TelemetrySchema = z.object({
   qq:                   z.number().nullable().optional(),
   di:                   z.union([z.boolean(), z.number()]).nullable().optional(),
   sr:                   z.boolean().nullable().optional(),
+
+  devices: z.object({
+    sleep_monitor: SleepMonitorDeviceSchema.optional(),
+    BM: BerryDeviceSchema.optional(),
+  }).optional(),
 }).passthrough(); // Passthrough remains as final structural safety net
 
 /**
