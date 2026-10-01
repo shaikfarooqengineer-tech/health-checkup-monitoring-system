@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import valkey.asyncio as valkey
 from valkey.exceptions import TimeoutError
 
-from backend.db.mongo import db, telemetry_db
+from backend.db.mongo import db, telemetry_db, berry_db
 from backend.db.valkey_client import valkey_manager
 from backend.core.connection_manager import event_bus
 from backend.services.telemetry_service import resolve_telemetry, wrap_telemetry_frame
@@ -29,7 +29,7 @@ async def sync_single_device(device: dict, semaphore: asyncio.Semaphore):
         try:
             # 1. TARGET CORRECT COLLECTION & PROJECTION
             if device_type == "BM":
-                latest_doc = await telemetry_db["berry-vitals"].find_one(
+                latest_doc = await berry_db["berry-vitals"].find_one(
                     {"device_id": device_serial},
                     sort=[("timestamps.epoch", -1)],
                     # Project the nested timestamps object for v2.0.0 schema
@@ -118,18 +118,18 @@ async def valkey_telemetry_subscriber():
     Includes MQTT Envelope Unwrapping to handle stringified inner payloads.
     """
     logger.info("Starting Valkey Telemetry Subscriber...")
-    channel = os.environ.get("VALKEY_CHANNEL", "hospital.telemetry.events")
+    channel = os.environ.get("BERRY_VALKEY_CHANNEL", os.environ.get("VALKEY_CHANNEL", "hivemq.telemetry.events"))
     
     valkey_kwargs = {
-        "host": os.environ.get("VALKEY_HOST", "localhost"),
-        "port": int(os.environ.get("VALKEY_PORT", 6379)),
+        "host": os.environ.get("BERRY_VALKEY_HOST", os.environ.get("VALKEY_HOST", "localhost")),
+        "port": int(os.environ.get("BERRY_VALKEY_PORT", os.environ.get("VALKEY_PORT", 6380))),
         "decode_responses": True,
         "health_check_interval": 30,
         "retry_on_timeout": True
     }
     
     # Secure Password Checking: Bypasses blank/null AUTH attempts
-    raw_pwd = os.environ.get("VALKEY_PASSWORD")
+    raw_pwd = os.environ.get("BERRY_VALKEY_PASS", os.environ.get("VALKEY_PASSWORD"))
     if raw_pwd and isinstance(raw_pwd, str):
         clean_pwd = raw_pwd.strip()
         if clean_pwd and clean_pwd.lower() not in ["none", "null"]:
@@ -147,32 +147,31 @@ async def valkey_telemetry_subscriber():
             async for message in pubsub.listen():
                 if message["type"] == "message":
                     try:
-                        # 1. Parse the outer MQTT envelope
-                        envelope = json.loads(message["data"])
+                        # 1. Parse raw message payload
+                        raw_event = json.loads(message["data"])
                         
-                        # 2. MQTT ENVELOPE UNWRAPPING & INNER JSON PARSING
-                        if isinstance(envelope, dict) and "payload" in envelope and ("qos" in envelope or "retain" in envelope):
-                            inner_payload_str = envelope.get("payload")
-                            
-                            if isinstance(inner_payload_str, str):
-                                try:
-                                    payload = json.loads(inner_payload_str)
-                                except json.JSONDecodeError:
-                                    logger.warning("Failed to parse inner payload string, using envelope as fallback.")
-                                    payload = envelope
-                            else:
-                                payload = inner_payload_str
-                                
-                            mqtt_topic = envelope.get("topic", "")
-                            topic_parts = mqtt_topic.split("/")
-                            topic_device_serial = topic_parts[1] if len(topic_parts) >= 2 else None
-                        else:
-                            payload = envelope
-                            topic_device_serial = None
+                        # 2. Recursive / robust JSON unwrapping
+                        payload = raw_event.get("payload") if isinstance(raw_event, dict) else raw_event
+                        if isinstance(payload, str):
+                            try:
+                                payload = json.loads(payload)
+                            except json.JSONDecodeError:
+                                pass
+                        if not isinstance(payload, dict):
+                            payload = raw_event if isinstance(raw_event, dict) else {}
+
+                        topic = raw_event.get("topic", "") if isinstance(raw_event, dict) else ""
+                        topic_parts = topic.split("/")
+                        topic_device_serial = topic_parts[1] if len(topic_parts) >= 2 and topic_parts[0] == "telemetry" else None
+
+                        if not isinstance(payload, dict):
+                            logger.warning("Parsed payload is not a dict, skipping. Type: %s", type(payload))
+                            continue
 
                         # 3. DEFENSIVE DEVICE SERIAL EXTRACTION CHAIN
+                        device_dict = payload.get("device") if isinstance(payload.get("device"), dict) else {}
                         device_serial = (
-                            payload.get("device", {}).get("device_id") or
+                            device_dict.get("device_id") or
                             payload.get("device_id") or
                             topic_device_serial or  
                             payload.get("client_id") 
@@ -183,12 +182,12 @@ async def valkey_telemetry_subscriber():
                             continue
 
                         # 4. DUAL-TOPIC NAMESPACE ROUTING
-                        topic = payload.get("topic")
-                        device_type = payload.get("device", {}).get("device_type") or payload.get("device_type")
+                        topic = payload.get("topic") or raw_event.get("topic", "")
+                        device_type = device_dict.get("device_type") or payload.get("device_type")
                         
-                        if topic == "analytics":
+                        if "analytics" in topic:
                             cache_key = f"telemetry:berry-analytics:{device_serial}"
-                        elif topic == "berry-vitals" or device_type == "BM":
+                        elif "berry-vitals" in topic or "vitals" in topic or device_type == "BM":
                             cache_key = f"telemetry:berry-vitals:{device_serial}"
                         else:
                             raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
@@ -197,7 +196,7 @@ async def valkey_telemetry_subscriber():
                         # 5. CACHE WRITE
                         if valkey_manager.client:
                             try:
-                                await valkey_manager.client.setex(cache_key, 3600, json.dumps(payload))
+                                await valkey_manager.client.setex(cache_key, 3600, json.dumps(payload, default=str))
                             except Exception as ce:
                                 logger.debug(f"Failed to cache payload in Valkey RAM: {ce}")
                             
@@ -208,12 +207,16 @@ async def valkey_telemetry_subscriber():
                         if valkey_manager.client:
                             cached_route_str = await valkey_manager.client.get(route_cache_key)
                             if cached_route_str:
-                                routing_info = json.loads(cached_route_str)
+                                try:
+                                    routing_info = json.loads(cached_route_str)
+                                except Exception:
+                                    routing_info = None
                         
                         if not routing_info and db is not None:
+                            possible_serials = [device_serial, f"BM-{device_serial}", device_serial.replace("BM-", "")]
                             device_doc = await db.devices.find_one(
-                                {"device_serial": device_serial}, 
-                                {"assigned_patient_id": 1, "device_type": 1}
+                                {"device_serial": {"$in": possible_serials}}, 
+                                {"assigned_patient_id": 1, "device_type": 1, "device_serial": 1}
                             )
                             
                             if device_doc and device_doc.get("assigned_patient_id"):
@@ -227,12 +230,24 @@ async def valkey_telemetry_subscriber():
                                         json.dumps(routing_info), 
                                         ex=86400 
                                     )
+                                    found_serial = device_doc.get("device_serial")
+                                    if found_serial and found_serial != device_serial:
+                                        await valkey_manager.client.set(
+                                            f"route:{found_serial}", 
+                                            json.dumps(routing_info), 
+                                            ex=86400 
+                                        )
                         
                         # 6. Route instantly to WebSocket memory
                         if routing_info:
                             patient_id = routing_info["patient_id"]
-                            resolved_payload = await resolve_telemetry(patient_id)
-                            await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved_payload))
+                            async def _resolve_and_publish(pid):
+                                try:
+                                    resolved_payload = await resolve_telemetry(pid)
+                                    await event_bus.publish(pid, wrap_telemetry_frame(pid, resolved_payload))
+                                except Exception as ex:
+                                    logger.error(f"Error publishing telemetry frame for patient {pid}: {ex}", exc_info=True)
+                            asyncio.create_task(_resolve_and_publish(patient_id))
                             
                     except Exception as e:
                         logger.error(f"Error processing Valkey message payload: {e}", exc_info=True)

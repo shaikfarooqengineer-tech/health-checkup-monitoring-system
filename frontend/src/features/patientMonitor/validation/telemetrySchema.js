@@ -103,7 +103,7 @@ export const TelemetrySchema = z.object({
   event_id:             z.string().optional(), // 🌟 Made optional to support offline envelopes
   device_type:          z.string().nullable().optional(), // 🌟 Made optional to support offline envelopes
   device_id:            z.string().optional(), // 🌟 Made optional to support offline envelopes
-  source:               z.enum(["live", "empty", "stale"]).optional(),
+  source:               z.enum(["live", "empty", "stale", "database"]).optional(),
   no_device:            z.boolean().optional(),
   firmware:             z.union([z.string(), z.number()]).nullable().optional(),
   client_id:            z.string().nullable().optional(),

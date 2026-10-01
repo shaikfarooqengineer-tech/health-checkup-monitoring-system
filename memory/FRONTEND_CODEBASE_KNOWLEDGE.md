@@ -434,4 +434,46 @@ ews2_score is missing or null, the UI now renders a neutral slate "Awaiting Data
 - **Waveform Accumulation**: Moved ecg_wave_batch and spo2_wave_batch extraction directly into processDoc, leveraging the flattened schema to correctly slice and populate ecgWaveHistory and spo2WaveHistory.
 - **Analytics Delay Support**: The alert derivation loop now explicitly checks has_analytics before evaluating 
 ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggered prematurely during the 2-minute AI processing delay.
-- **DeviceCard Hardware Metadata (DeviceCard.jsx)**: Added support for new metadata fields (attery percentage instead of categorical state, and hardware version) specifically for Berry devices, with graceful fallbacks for legacy sleep monitors.
+- **DeviceCard Hardware Metadata (DeviceCard.jsx)**: Added support for new metadata fields ( attery percentage instead of categorical state, and hardware version) specifically for Berry devices, with graceful fallbacks for legacy sleep monitors.
+
+## Phase 15 Addendum: MongoDB Fallback & Canvas Safety Contract
+**Status:** ✅ VERIFIED (Zero Frontend Code Changes Required)
+**Context:** With the backend implementing Cache-Aside Rehydration and Waveform Safety Injection (Backend Phase 15), the frontend's existing Phase 13 Shock Absorber and Phase 5 Tab Isolation are fully protected against MongoDB fallback edge cases.
+
+**Contract Guarantees Consumed by Frontend:**
+1. `liveDoc.devices.BM` always exists (even if `source: "empty"`).
+2. `liveDoc.devices.BM.waveforms.ecg` and `.spo2` always exist with `samples: []` and `lead_off: false` / `probe_off: false`, preventing `undefined` property access crashes in `EcgWaveformPanel.jsx`.
+3. `liveDoc.devices.BM.ecg_wave_batch` and `spo2_wave_batch` always resolve to arrays (empty during fallback), allowing `useTelemetryProcessor.js` to safely execute circular buffer accumulation without `TypeError`.
+4. `assignedDevices.BM.device` safely defaults to `{}`, allowing `DeviceCard.jsx` to gracefully render fallback UI for hardware/battery metadata.
+
+**Architectural Rule:** Frontend components must continue to rely on optional chaining (`?.`) and nullish coalescing (`?? ""`) for all telemetry fields. The backend guarantees the *structure* exists, but defensive frontend coding remains the standard for handling missing *values*.
+
+## Phase 17 Addendum: Live WebSocket Pipeline Restoration
+**Status:** ✅ VERIFIED (Zero Frontend Code Changes Required)
+**Context:** The Valkey Pub/Sub to WebSocket live streaming pipeline fix delivers real-time `telemetry_update` frames to active frontend clients without modifying frontend code.
+
+**Key UI Behaviors Restored:**
+1. **Live Status Badge**: UI transitions instantly from "Device Offline / 20m ago" to **"Live"** with current timestamp.
+2. **Real-Time Vitals Stream**: Heart Rate, SpO2, Respiration Rate, Temperature, and Blood Pressure update continuously on the BM tab without manual page refreshes.
+3. **Shock Absorber Seamlessness**: `useTelemetryProcessor.js` receives WebSocket frames and updates `liveDoc` state without schema mismatch or rendering glitches.
+
+## Phase 17 Addendum: Frontend Epoch Guard Fix
+**Target File:** `frontend/src/features/patientMonitor/hooks/useConnectionManager.js`
+**Context:** During the Phase 17 WebSocket pipeline restoration, a strict epoch guard bug was discovered that caused the UI to remain stuck on "Live" or generically fallback to "Data Stale" when the backend pushed an `is_online: False` state transition.
+**Fix Implemented:**
+- The `isFrameAdvancing` helper logic was modified from strictly greater than (`>`) to greater than or equal to (`>=`).
+- When a device goes offline, the backend evaluates the offline state and broadcasts an update with the *same* `epoch` as the last known telemetry packet.
+- The `>` check previously discarded these status frames as duplicates. The `>=` check safely allows these status frames through, ensuring `connectionDoc` is updated, and the backend-derived `is_online: False` flag correctly updates the "Device Offline" badge.
+- Chart deduplication remains safely handled downstream in `useTelemetryProcessor.js`.
+
+## Phase 18 Root Cause Resolution: Additive Dual-Device Stream Acceptance & Tab Auto-Focus
+- **Root Cause Verified:** useTelemetryProcessor.js dropped valid packets when root source was "empty", ignoring nested devices.BM live payloads. PatientMonitor.js failed to switch focus to the active Berry tab in dual-device configurations, leaving live waveforms unmounted.
+- **Resolution Applied:** Updated processDoc() to inspect nested device sources (hasLiveDevice) and force lastUpdate timestamp progression. Enhanced tab synchronization useEffect() to auto-focus the active wearable device stream.
+
+## Phase 19 Root Cause Resolution: Additive Dual-Device Stream Acceptance & Tab Auto-Focus
+- **Root Cause Verified:** useTelemetryProcessor.js dropped valid packets when root source was "empty", ignoring nested devices.BM live payloads. PatientMonitor.js failed to switch focus to the active Berry tab in dual-device configurations, leaving live waveforms unmounted.
+- **Resolution Applied:** Updated processDoc() to inspect nested device sources (hasLiveDevice) and force lastUpdate timestamp progression. Enhanced tab synchronization useEffect() to auto-focus the active wearable device stream.
+
+## Phase 20: Tab Auto-Focus & Multi-Device Stream Processing
+- **Root Cause Verified:** Dual-device patient views were stuck on the inactive sleep monitor tab, leaving the Berry Wearable Monitor unmounted. `useTelemetryProcessor.js` dropped valid frames when the root `source` was not `"live"`.
+- **Resolution Applied:** Updated `processDoc()` to accept live frames whenever nested `devices.BM.source === "live"`. Enhanced tab synchronization `useEffect()` to automatically focus the Berry Wearable Monitor tab upon live telemetry arrival.

@@ -3,14 +3,16 @@
 # PURPOSE: O(1) telemetry resolver, cache invalidation, data normalizers, and validators.
 # ══════════════════════════════════════════════════════════════════════════════
 
+import os
 import json
 import logging
 import asyncio
 from datetime import datetime, timezone
+from typing import Union
 from fastapi import HTTPException
 
 from backend.models import User, UserRole
-from backend.db.mongo import db, telemetry_db
+from backend.db.mongo import db, telemetry_db, berry_db
 from backend.db.valkey_client import valkey_manager
 
 logger = logging.getLogger(__name__)
@@ -42,16 +44,11 @@ async def invalidate_device_cache(device_serial: str):
 
 
 async def resolve_telemetry(patient_id: str) -> dict:
-    """
-    Resolves telemetry across all devices assigned to a patient.
-    Preserves top-level flat fields for legacy sleep_monitor devices (zero frontend regression)
-    and introduces an additive 'devices' dictionary mapping device_type to state.
-    """
-    if db is None or telemetry_db is None:
+    if db is None:
         return {
             "source": "empty",
             "no_device": True,
-            "device_type": "sleep_monitor",
+            "device_type": "BM",
             "reason": "Database unavailable",
         }
 
@@ -63,7 +60,7 @@ async def resolve_telemetry(patient_id: str) -> dict:
         return {
             "source": "empty",
             "no_device": True,
-            "device_type": "sleep_monitor",
+            "device_type": "BM",
             "reason": "No device assigned to this patient",
         }
 
@@ -73,24 +70,36 @@ async def resolve_telemetry(patient_id: str) -> dict:
         if dtype == "BM":
             resolved_by_type["BM"] = await _resolve_berry_device(device)
         else:
+            # Preserve legacy non-contact sleep monitoring (untouched resolver)
             resolved_by_type[dtype] = await _resolve_sleep_monitor_device(device)
 
+    bm_resolved = resolved_by_type.get("BM")
     sleep_monitor_resolved = resolved_by_type.get("sleep_monitor")
 
-    # Additive Contract: flat keys mirror exact legacy behavior sourced from sleep_monitor
-    if sleep_monitor_resolved:
+    # Pure RAM real-time promotion: live Berry stream takes priority at root envelope
+    if bm_resolved and bm_resolved.get("source") == "live":
+        flat = dict(bm_resolved)
+        flat["device_type"] = "BM"
+        flat["device_serial"] = bm_resolved.get("device_id")
+    elif sleep_monitor_resolved and sleep_monitor_resolved.get("source") == "live":
         flat = dict(sleep_monitor_resolved)
+        flat["device_type"] = "sleep_monitor"
+    elif bm_resolved and bm_resolved.get("source") != "empty":
+        flat = dict(bm_resolved)
+        flat["device_type"] = "BM"
     else:
-        # Dynamic fallback: derives is_online and source across assigned devices for BM-only patients
-        any_online = any(d.get("is_online", False) for d in resolved_by_type.values())
-        any_live = any(d.get("source") == "live" for d in resolved_by_type.values())
-        flat = {
-            "source": "live" if any_live else "empty",
+        flat = dict(sleep_monitor_resolved) if sleep_monitor_resolved else {
+            "source": "empty",
             "no_device": False,
-            "reason": "No sleep_monitor telemetry received yet",
-            "is_online": any_online,
+            "reason": "No telemetry received yet",
+            "is_online": False,
         }
 
+    # Ensure root online status and source reflect ANY active streaming device
+    any_live = any(d.get("source") == "live" for d in resolved_by_type.values() if isinstance(d, dict))
+    any_online = any(d.get("is_online") is True for d in resolved_by_type.values() if isinstance(d, dict))
+    flat["is_online"] = any_online
+    flat["source"] = "live" if any_live else flat.get("source", "empty")
     flat["devices"] = resolved_by_type
     flat["no_device"] = False
     return flat
@@ -273,16 +282,49 @@ async def _resolve_sleep_monitor_device(device: dict) -> dict:
     return merged
 
 
-async def _resolve_berry_device(device: dict) -> dict:
+async def _resolve_berry_device(device: Union[dict, str]) -> dict:
     """
     Helper resolving dual-topic Berry telemetry from Valkey (MGET) or MongoDB fallback.
     Fuses Topic A (berry-vitals) and Topic B (analytics) into a unified state envelope.
+    
+    STALENESS & FALLBACK ALGORITHM:
+    1. Valkey Attempt: Read telemetry:berry-vitals:{serial} & telemetry:berry-analytics:{serial}.
+    2. Freshness Evaluation: If max_epoch <= STALENESS_THRESHOLD_SECONDS, source = "live", is_online = True.
+    3. MongoDB Fallback Trigger: If Valkey missed or data is stale, query berry-vitals & berry-analytics.
+    4. Rehydration: Write MongoDB fallback data to Valkey via setex (TTL 3600s) with safe waveforms.
+    5. State Contract: Fallback yields source = "database", is_online = False. Empty yields source = "empty", is_online = False.
     """
-    serial = device["device_serial"]
+    
+    # ── 1. Defensive serial extraction ──
+    if isinstance(device, dict):
+        serial = device.get("device_serial") or device.get("device_id", "")
+    else:
+        serial = str(device)
+    
+    if not serial:
+        return {
+            "device_id": "unknown",
+            "device_type": "BM",
+            "source": "empty",
+            "is_online": False,
+            "reason": "Missing device_serial in resolver input",
+            "epoch": 0,
+            "timestamps": {"iso_timestamp": None, "epoch": None},
+            "iso_timestamp": None,
+            "vitals": {},
+            "waveforms": {"ecg": {"samples": [], "lead_off": False, "sample_rate_hz": 250}, "spo2": {"samples": [], "probe_off": False, "sample_rate_hz": 100}},
+            "ecg_wave_batch": [],
+            "spo2_wave_batch": [],
+        }
+
     vitals_doc = None
     analytics_doc = None
+    source = "live"
+    is_online = True
 
-    # 1. OPTIMIZATION: Ultra-fast RAM MGET for both topics
+    # ─────────────────────────────────────────────────────────────
+    # 1. VALKEY ATTEMPT: Ultra-fast RAM MGET for both topics
+    # ─────────────────────────────────────────────────────────────
     if valkey_manager.client:
         try:
             keys = [
@@ -295,17 +337,97 @@ async def _resolve_berry_device(device: dict) -> dict:
         except Exception as e:
             logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
 
-    # 2. OPTIMIZATION: Run concurrent MongoDB Fallback Queries if Cache is completely empty
-    if not vitals_doc and not analytics_doc:
-        vitals_task = telemetry_db["berry-vitals"].find_one(
-            {"device_id": serial}, sort=[("timestamps.epoch", -1)], projection={"_id": 0}
-        )
-        analytics_task = telemetry_db["berry-analytics"].find_one(
-            {"device_id": serial}, sort=[("timestamps.epoch", -1)], projection={"_id": 0}
-        )
-        vitals_doc, analytics_doc = await asyncio.gather(vitals_task, analytics_task)
+    # ─────────────────────────────────────────────────────────────
+    # 2. EPOCH EXTRACTION & FRESHNESS EVALUATION
+    # ─────────────────────────────────────────────────────────────
+    vitals_epoch = 0
+    if vitals_doc:
+        vitals_epoch = int(vitals_doc.get("timestamps", {}).get("epoch", 0) or vitals_doc.get("epoch", 0) or vitals_doc.get("ts", 0) or 0)
+    
+    analytics_epoch = 0
+    if analytics_doc:
+        analytics_epoch = int(analytics_doc.get("timestamps", {}).get("epoch", 0) or analytics_doc.get("epoch", 0) or analytics_doc.get("ts", 0) or 0)
+    
+    if vitals_epoch > 1e11: vitals_epoch = int(vitals_epoch / 1000)
+    if analytics_epoch > 1e11: analytics_epoch = int(analytics_epoch / 1000)
+    
+    max_epoch = max(vitals_epoch, analytics_epoch)
+    current_epoch = int(datetime.now(timezone.utc).timestamp())
+    staleness_threshold = int(os.environ.get("STALENESS_THRESHOLD_SECONDS", 60))
+    is_fresh = (max_epoch > 0) and ((current_epoch - max_epoch) <= staleness_threshold)
 
-    # 3. Empty state (Explicitly nullify timestamps to prevent sleep_monitor leakage)
+    # ─────────────────────────────────────────────────────────────
+    # 3. CONDITIONAL FALLBACK TRIGGER (VALKEY MISS OR STALE)
+    # ─────────────────────────────────────────────────────────────
+    if (not vitals_doc and not analytics_doc) or not is_fresh:
+        mongo_vitals_doc, mongo_analytics_doc = None, None
+        if berry_db is not None:
+            async def _fetch_mongo_doc(coll_name: str):
+                try:
+                    coll = berry_db[coll_name]
+                    doc = await coll.find_one(
+                        {"device.device_id": serial},
+                        sort=[("timestamps.epoch", -1), ("epoch", -1), ("ts", -1)],
+                        projection={"_id": 0}
+                    )
+                    if not doc:
+                        doc = await coll.find_one(
+                            {"device_id": serial},
+                            sort=[("timestamps.epoch", -1), ("epoch", -1), ("ts", -1)],
+                            projection={"_id": 0}
+                        )
+                    return doc
+                except Exception as ex:
+                    logger.warning(f"MongoDB query failed for collection {coll_name}, serial {serial}: {ex}")
+                    return None
+
+            try:
+                mongo_vitals_doc, mongo_analytics_doc = await asyncio.gather(
+                    _fetch_mongo_doc("berry-vitals"),
+                    _fetch_mongo_doc("berry-analytics")
+                )
+            except Exception as e:
+                logger.warning(f"MongoDB fallback gather failed for BM {serial}: {e}")
+
+        if mongo_vitals_doc or mongo_analytics_doc:
+            vitals_doc = mongo_vitals_doc
+            analytics_doc = mongo_analytics_doc
+            source = "database"
+            is_online = False
+
+            # Rehydration back to Valkey via setex (TTL 3600s)
+            if valkey_manager.client:
+                try:
+                    if vitals_doc:
+                        rehydrate_vitals = dict(vitals_doc)
+                        if "waveforms" not in rehydrate_vitals or not rehydrate_vitals["waveforms"]:
+                            rehydrate_vitals["waveforms"] = {
+                                "ecg": {"samples": [], "lead_off": False, "sample_rate_hz": 250},
+                                "spo2": {"samples": [], "probe_off": False, "sample_rate_hz": 100}
+                            }
+                        await valkey_manager.client.setex(
+                            f"telemetry:berry-vitals:{serial}",
+                            3600,
+                            json.dumps(rehydrate_vitals, default=str)
+                        )
+                    if analytics_doc:
+                        await valkey_manager.client.setex(
+                            f"telemetry:berry-analytics:{serial}",
+                            3600,
+                            json.dumps(analytics_doc, default=str)
+                        )
+                except Exception as ex:
+                    logger.warning(f"Valkey rehydration setex failed for BM {serial}: {ex}")
+        else:
+            source = "empty"
+            is_online = False
+    else:
+        source = "live"
+        is_online = True
+
+    # ─────────────────────────────────────────────────────────────
+    # 4. EMPTY STATE CHECK
+    # ─────────────────────────────────────────────────────────────
     if not vitals_doc and not analytics_doc:
         return {
             "device_id": serial,
@@ -316,34 +438,66 @@ async def _resolve_berry_device(device: dict) -> dict:
             "epoch": 0,
             "timestamps": {"iso_timestamp": None, "epoch": None},
             "iso_timestamp": None,
+            "vitals": {},
+            "waveforms": {
+                "ecg": {"samples": [], "lead_off": False, "sample_rate_hz": 250},
+                "spo2": {"samples": [], "probe_off": False, "sample_rate_hz": 100}
+            },
+            "ecg_wave_batch": [],
+            "spo2_wave_batch": [],
         }
 
-    # 4. Epoch Extraction from NESTED timestamps
-    vitals_epoch = int(vitals_doc.get("timestamps", {}).get("epoch", 0)) if vitals_doc else 0
-    analytics_epoch = int(analytics_doc.get("timestamps", {}).get("epoch", 0)) if analytics_doc else 0
+    # ─────────────────────────────────────────────────────────────
+    # 5. FINAL EPOCH EXTRACTION & PAYLOAD FUSION
+    # ─────────────────────────────────────────────────────────────
+    vitals_epoch = 0
+    if vitals_doc:
+        vitals_epoch = int(vitals_doc.get("timestamps", {}).get("epoch", 0) or vitals_doc.get("epoch", 0) or vitals_doc.get("ts", 0) or 0)
+    
+    analytics_epoch = 0
+    if analytics_doc:
+        analytics_epoch = int(analytics_doc.get("timestamps", {}).get("epoch", 0) or analytics_doc.get("epoch", 0) or analytics_doc.get("ts", 0) or 0)
+    
+    if vitals_epoch > 1e11: vitals_epoch = int(vitals_epoch / 1000)
+    if analytics_epoch > 1e11: analytics_epoch = int(analytics_epoch / 1000)
     
     max_epoch = max(vitals_epoch, analytics_epoch)
-    current_epoch = int(datetime.now(timezone.utc).timestamp())
-    is_online = (current_epoch - max_epoch) < 60 if max_epoch > 0 else False
+    base_doc = vitals_doc or analytics_doc or {}
 
-    # 5. Fused Dictionary (Strictly nested v2.0.0 contract)
+    waveforms = vitals_doc.get("waveforms", {}) if vitals_doc and isinstance(vitals_doc.get("waveforms"), dict) else {}
+    ecg_wave_batch = waveforms.get("ecg", {}).get("samples", []) if isinstance(waveforms.get("ecg"), dict) else []
+    spo2_wave_batch = waveforms.get("spo2", {}).get("samples", []) if isinstance(waveforms.get("spo2"), dict) else []
+
+    safe_waveforms = dict(waveforms) if waveforms else {}
+    if "ecg" not in safe_waveforms or not isinstance(safe_waveforms["ecg"], dict):
+        safe_waveforms["ecg"] = {"samples": ecg_wave_batch, "lead_off": False, "sample_rate_hz": 250}
+    if "spo2" not in safe_waveforms or not isinstance(safe_waveforms["spo2"], dict):
+        safe_waveforms["spo2"] = {"samples": spo2_wave_batch, "probe_off": False, "sample_rate_hz": 100}
+
+    iso_ts = base_doc.get("timestamps", {}).get("iso_timestamp") or base_doc.get("iso_timestamp")
+    if not iso_ts and max_epoch > 0:
+        iso_ts = datetime.fromtimestamp(max_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     return {
         "device_id": serial,
         "device_type": "BM",
         "is_online": is_online,
-        "source": "live",
+        "source": source,
         "epoch": max_epoch,
-        "iso_timestamp": (vitals_doc or analytics_doc or {}).get("timestamps", {}).get("iso_timestamp"),
-        "device": (vitals_doc or analytics_doc or {}).get("device", {}),
-        "patient": (vitals_doc or analytics_doc or {}).get("patient", {}),
-        "timestamps": (vitals_doc or analytics_doc or {}).get("timestamps", {}),
+        "iso_timestamp": iso_ts,
+        "device": base_doc.get("device", {}),
+        "patient": base_doc.get("patient", {}),
+        "timestamps": base_doc.get("timestamps", {}) or {"iso_timestamp": iso_ts, "epoch": max_epoch},
         "signal_quality": vitals_doc.get("signal_quality", {}) if vitals_doc else {},
         "vitals": vitals_doc.get("vitals", {}) if vitals_doc else {},
-        "waveforms": vitals_doc.get("waveforms", {}) if vitals_doc else {},
+        "waveforms": safe_waveforms,
+        "ecg_wave_batch": ecg_wave_batch,
+        "spo2_wave_batch": spo2_wave_batch,
         "clinical": analytics_doc.get("clinical", {}) if analytics_doc else {},
         "triggers_alarms": analytics_doc.get("triggers_alarms", {}) if analytics_doc else {},
-        "metadata": (vitals_doc or analytics_doc or {}).get("metadata", {}),
+        "metadata": base_doc.get("metadata", {}),
     }
+
 
 
 def validate_device_available(device_doc: dict):
@@ -441,6 +595,7 @@ def wrap_telemetry_frame(patient_id: str, resolved: dict) -> dict:
     """
     return {
         **resolved,
+        "epoch": resolved.get("epoch", 0),
         "type": "telemetry_update",
         "patient_id": patient_id,
         "timestamp": resolved.get("iso_timestamp") or datetime.now(timezone.utc).isoformat(),

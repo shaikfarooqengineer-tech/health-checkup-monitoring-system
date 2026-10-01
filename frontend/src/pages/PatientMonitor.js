@@ -76,7 +76,7 @@ const resolveBackendUrl = () => {
       port === "5173" || 
       port === "8080"
     ) {
-      httpUrl = `${protocol}//${hostname}:8000`; // Points cleanly to local FastAPI backends
+      httpUrl = `${protocol}//${hostname}:8002`; // Points cleanly to local FastAPI backends
     } else {
       httpUrl = window.location.origin;
     }
@@ -201,9 +201,19 @@ export default function PatientMonitor() {
 
   // 7. Active Tab Synchronizer Effect (UNCONDITIONAL)
   useEffect(() => {
-    if (hasBM && !hasSM) setActiveTab("BM");
-    else if (hasSM && !hasBM) setActiveTab("sleep_monitor");
-  }, [hasSM, hasBM]);
+    if (hasBM && !hasSM) {
+      setActiveTab("BM");
+    } else if (hasSM && !hasBM) {
+      setActiveTab("sleep_monitor");
+    } else if (isDual) {
+      // If dual device, automatically activate BM if BM is live and sleep_monitor is not
+      const bmIsLive = assignedDevices.BM?.source === "live";
+      const smIsLive = assignedDevices.sleep_monitor?.source === "live";
+      if (bmIsLive && !smIsLive) {
+        setActiveTab("BM");
+      }
+    }
+  }, [hasSM, hasBM, isDual, assignedDevices]);
 
   // 8. Active Telemetry Scoping (useMemo)
   const activeTelemetry = useMemo(() => {

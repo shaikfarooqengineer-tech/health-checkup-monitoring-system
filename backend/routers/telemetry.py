@@ -15,7 +15,7 @@ from backend.models import (
     IngestionPayload, DashboardData, Patient, Vitals, RoomStatus,
     DeviceStatus, Alert, SleepQuality, ActivityLevel, UserRole
 )
-from backend.db.mongo import db, telemetry_db
+from backend.db.mongo import db, telemetry_db, berry_db
 from backend.db.valkey_client import valkey_manager
 from backend.core.security import get_current_user
 from backend.core.connection_manager import manager, event_bus
@@ -108,7 +108,7 @@ async def ingest_telemetry(data: IngestionPayload):
         vitals_doc = data.payload.copy()
         waveform_data = vitals_doc.pop("waveforms", None)
         
-        tasks = [telemetry_db["berry-vitals"].insert_one(vitals_doc)]
+        tasks = [berry_db["berry-vitals"].insert_one(vitals_doc)]
         
         if waveform_data:
             epoch_val = vitals_doc.get("timestamps", {}).get("epoch") or vitals_doc.get("epoch") or 0
@@ -118,12 +118,12 @@ async def ingest_telemetry(data: IngestionPayload):
                 "_ttl_at": datetime.now(timezone.utc),  # Native datetime for MongoDB TTL
                 "waveforms": waveform_data
             }
-            tasks.append(telemetry_db["berry-waveforms"].insert_one(waveform_doc))
+            tasks.append(berry_db["berry-waveforms"].insert_one(waveform_doc))
             
         asyncio.create_task(asyncio.gather(*tasks))
         
     elif target_collection == "berry-analytics":
-        asyncio.create_task(telemetry_db["berry-analytics"].insert_one(data.payload))
+        asyncio.create_task(berry_db["berry-analytics"].insert_one(data.payload))
     else:
         asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
 
@@ -457,7 +457,7 @@ async def get_patient_telemetry_history(
 
     # 2. SELECT MONGO COLLECTION DYNAMICALLY
     if target_device_type == "BM":
-        history_collection = telemetry_db["berry-vitals"]
+        history_collection = berry_db["berry-vitals"]
     else:
         history_collection = telemetry_db.vitals
 

@@ -13,11 +13,14 @@ logger = logging.getLogger(__name__)
 client = None
 db = None
 telemetry_db = None
+berry_db = None  # <--- NEW: Third database handle for Berry Wearable
 
 try:
     mongo_url = os.environ.get('MONGO_URL')
+    berry_mongo_uri = os.environ.get('BERRY_MONGO_URI')
     db_name = os.environ.get('DB_NAME')
     telemetry_db_name = os.environ.get('TELEMETRY_DB_NAME', 'vitals_monitoring')
+    berry_db_name = os.environ.get('BERRY_MONGO_DB_NAME')  # <--- NEW
 
     if not mongo_url or not db_name:
         raise ValueError("MONGO_URL and DB_NAME must be set in .env file")
@@ -33,11 +36,26 @@ try:
     )
     db = client[db_name]                                    # Main app database context (users, sessions, devices)
     telemetry_db = client[telemetry_db_name]                # IoT telemetry database context (vitals, sleep, alerts)
-    logger.info(f"Connected to App DB: {db_name} and Telemetry DB: {telemetry_db_name}")
+    
+    if berry_mongo_uri != mongo_url:
+        berry_client = AsyncIOMotorClient(
+            berry_mongo_uri,
+            serverSelectionTimeoutMS=2000,
+            maxPoolSize=200,
+            minPoolSize=10,
+            maxIdleTimeMS=45000,
+            waitQueueTimeoutMS=5000
+        )
+        berry_db = berry_client[berry_db_name]
+    else:
+        berry_db = client[berry_db_name]                        # <--- NEW: Logical DB handle
+    
+    logger.info(f"Connected to App DB: {db_name}, Telemetry DB: {telemetry_db_name}, Berry DB: {berry_db_name}")
 except Exception as e:
     logger.warning(f"Failed to connect to MongoDB: {e}. Running without database connection.")
     db = None
     telemetry_db = None
+    berry_db = None
 
 
 async def create_indexes():
@@ -96,49 +114,58 @@ async def create_indexes():
             await telemetry_db.sleep.create_index([("device_id", 1), ("ts", -1)])
             await telemetry_db.alerts.create_index([("device_id", 1), ("ts", -1)])
             
+        # ══════════════════════════════════════════════════════════════════════
+        # BERRY WEARABLE DATABASE INDEXES (Physical Isolation)
+        # ══════════════════════════════════════════════════════════════════════
+        if berry_db is not None:
             # ── Berry Wearable: Vitals Indexes (1 Hz, waveforms stripped) ───────
-            # Flat indexes (work with ingestion layer's top-level device_id injection)
-            await telemetry_db["berry-vitals"].create_index([("device_id", 1), ("epoch", -1)])
-            await telemetry_db["berry-vitals"].create_index([("device_id", 1), ("ts", -1)])
-            await telemetry_db["berry-vitals"].create_index([("iso_timestamp", -1)])
-            # Nested v2.0.0 path index (for direct nested-field queries)
-            await telemetry_db["berry-vitals"].create_index(
+            await berry_db["berry-vitals"].create_index([("device_id", 1), ("epoch", -1)])
+            await berry_db["berry-vitals"].create_index([("device_id", 1), ("ts", -1)])
+            await berry_db["berry-vitals"].create_index([("iso_timestamp", -1)])
+            
+            # Nested v2.0.0 path index
+            await berry_db["berry-vitals"].create_index(
                 [("device.device_id", 1), ("timestamps.epoch", -1)],
                 name="berry_vitals_nested_device_epoch"
             )
+            
+            # PHASE 1 OPTIMIZATION: Single-Scan Fallback Index
+            await berry_db["berry-vitals"].create_index(
+                [("device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_vitals_flat_device_epoch_fallback",
+                background=True
+            )
 
             # ── Berry Wearable: Clinical Analytics Indexes (Event-driven) ───────
-            # Flat device_id (injected by ingestion layer) + nested epoch
-            await telemetry_db["berry-analytics"].create_index(
+            await berry_db["berry-analytics"].create_index(
                 [("device_id", 1), ("timestamps.epoch", -1)],
                 name="berry_analytics_device_epoch"
             )
-            # Nested v2.0.0 path index
-            await telemetry_db["berry-analytics"].create_index(
+            await berry_db["berry-analytics"].create_index(
                 [("device.device_id", 1), ("timestamps.epoch", -1)],
                 name="berry_analytics_nested_device_epoch"
             )
-            await telemetry_db["berry-analytics"].create_index(
+            await berry_db["berry-analytics"].create_index(
                 [("clinical.news2.total_score", -1)],
                 name="berry_analytics_news2_score"
             )
+            await berry_db["berry-analytics"].create_index(
+                [("device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_analytics_flat_device_epoch_fallback",
+                background=True
+            )
 
             # ── Berry Wearable: Waveform Indexes (High-frequency, 24h TTL) ──────
-            # Query index for waveform retrieval
-            await telemetry_db["berry-waveforms"].create_index(
+            await berry_db["berry-waveforms"].create_index(
                 [("device_id", 1), ("epoch", -1)],
                 name="berry_waveforms_device_epoch"
             )
-            # CRITICAL: TTL index for automatic 24-hour pruning.
-            # MongoDB TTL requires a BSON Date field. The ingestion layer MUST inject
-            # `_ttl_at` as a native Python datetime object (not an ISO string).
-            # Example in telemetry.py: data.payload["_ttl_at"] = datetime.now(timezone.utc)
-            await telemetry_db["berry-waveforms"].create_index(
+            await berry_db["berry-waveforms"].create_index(
                 [("_ttl_at", 1)],
-                expireAfterSeconds=86400,  # 24 hours
+                expireAfterSeconds=86400,
                 name="berry_waveforms_ttl"
             )
-            
-        logger.info("MongoDB indexes created")
+
+        logger.info("MongoDB indexes created across all 3 databases")
     except Exception as e:
         logger.error(f"Error creating indexes: {e}")

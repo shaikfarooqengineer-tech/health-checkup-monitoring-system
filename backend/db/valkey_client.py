@@ -17,9 +17,10 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 # Get Valkey connection parameters from environment variables
-VALKEY_HOST = os.getenv("VALKEY_HOST", "localhost")
-VALKEY_PORT = int(os.getenv("VALKEY_PORT", 6379))
-VALKEY_PASSWORD = os.getenv("VALKEY_PASSWORD")
+VALKEY_HOST = os.getenv("BERRY_VALKEY_HOST", os.getenv("VALKEY_HOST", "127.0.0.1"))
+VALKEY_PORT = int(os.getenv("BERRY_VALKEY_PORT", os.getenv("VALKEY_PORT", 6380)))
+VALKEY_PASSWORD = os.getenv("BERRY_VALKEY_PASS", os.getenv("VALKEY_PASSWORD"))
+
 
 class ValkeyManager:
     """Centralized async Valkey database client for Pub/Sub operations."""

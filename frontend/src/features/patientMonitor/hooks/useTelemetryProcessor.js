@@ -127,11 +127,8 @@ export function useTelemetryProcessor() {
 
     setLastUpdate(telemetryTime);
 
-    // Only update liveDoc (and charts/alerts) for real live telemetry
-    if (newDoc.source !== "live") {
-      // source === "empty" or "stale": connectionDoc is updated, liveDoc is preserved.
-      // Last real reading stays visible if the device goes offline.
-      return;
+    if (newDoc.source !== "live" && newDoc.source !== "database") {
+      return; // Safely discard truly empty frames
     }
 
     setLiveDoc(newDoc);
