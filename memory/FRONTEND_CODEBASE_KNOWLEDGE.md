@@ -477,3 +477,29 @@ ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggere
 ## Phase 20: Tab Auto-Focus & Multi-Device Stream Processing
 - **Root Cause Verified:** Dual-device patient views were stuck on the inactive sleep monitor tab, leaving the Berry Wearable Monitor unmounted. `useTelemetryProcessor.js` dropped valid frames when the root `source` was not `"live"`.
 - **Resolution Applied:** Updated `processDoc()` to accept live frames whenever nested `devices.BM.source === "live"`. Enhanced tab synchronization `useEffect()` to automatically focus the Berry Wearable Monitor tab upon live telemetry arrival.
+
+25. Phase 19 Verification: Zero Frontend Changes for Bifurcated Fallback
+- **Context:** Backend bifurcated MongoDB storage into `berry-vitals` (scalars) and `berry-waveforms` (high-frequency samples) for cost optimization. The backend resolver now performs a 3-collection merge during fallback to reconstruct the unified schema.
+- **Impact Assessment:** No frontend modifications were required. The backend's Schema Masking ensures that fallback payloads contain the identical `waveforms` object structure expected by `useTelemetryProcessor.js` (including `ecg.samples`, `spo2.samples`, `lead_off`, `probe_off`). The Zod validation in `telemetrySchema.js` passes without changes. The `liveDoc` preservation logic in `useTelemetryProcessor` (`if (newDoc.source !== "live" && newDoc.source !== "database") return;`) correctly handles the `source: "database"` fallback state.
+- **Files Verified (No Changes):** `useConnectionManager.js`, `useTelemetryProcessor.js`, `telemetrySchema.js`, `PatientMonitor.js`, `VitalsGrid.jsx`.
+
+## Phase 22 Execution: Historical Vitals Chart & Clinical Tooltip
+- **Objective:** Visualize persistent `berry-vitals` data with medical-grade precision.
+- **Implementation:** Created `HistoricalVitalsChart.jsx` featuring a custom `MedicalTooltip` that displays exact Date, Time, Timezone, and Epoch. Implemented Min-Max variance bands for downsampled data.
+- **Design System:** Integrated standard clinical color mappings (HR: Red, SpO2: Blue, RR: Green, Temp: Amber) and normal range `<ReferenceArea>` shading.
+- **Constraint Maintained:** Completely decoupled from the real-time `useTelemetryProcessor` state. Operates purely as an independent historical read-path.
+
+## Phase 22 Verification: Real-Time Stream Stabilization (Zero Client-Side Regression)
+- **Objective:** Verified live rendering of 1Hz telemetry updates for patient `user_288f5347b34c` following backend WebSocket 1006 remediation.
+- **Transport Verification:** Confirmed `useConnectionManager.js` successfully transitions through `CONNECTING` -> `AUTHENTICATING` -> `CONNECTED` ("Live") upon receiving `auth_ok`.
+- **State Machine Integrity:** Confirmed `useTelemetryProcessor.js` processes 1Hz `telemetry_update` frames without drops, updating `liveDoc`, vitals grids, and waveform histories.
+- **Visual Validation:** Confirmed elimination of "Closed: code=1006" banner and verified active ECG/SpO2 oscilloscope sweeping in the DOM.
+
+## Phase 24 Resolution: Zod Schema Tolerance for Null Timestamps (`iso_timestamp: null`)
+- **Root Cause Identified**: `TelemetrySchema` strictly defined `iso_timestamp: z.string().optional()`. When offline or initial snapshot packets sent `iso_timestamp: null`, Zod threw `ZodError: Expected string, received null`, causing `useConnectionManager.js` to discard all incoming frames and freeze React state.
+- **Fix Applied**: Updated `telemetrySchema.js` to define `iso_timestamp: z.string().nullable().optional()`, along with all vital and epoch fields.
+- **Validation Outcome**: Verified in browser DevTools that incoming WebSocket fallback frames pass validation, populating `liveDoc` and rendering "Device Offline - Showing Last Known Vitals" with active historical vitals.
+
+
+
+

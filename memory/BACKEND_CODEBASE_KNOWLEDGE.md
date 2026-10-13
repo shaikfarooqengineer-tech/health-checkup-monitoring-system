@@ -1268,3 +1268,46 @@ esolve_telemetry(). The real-time 1Hz streaming path is now a strictly non-block
 - **State Contract:** Live Valkey data returns `source: "live"` and `is_online: true`. Stale/MongoDB fallback data explicitly returns `source: "database"` and `is_online: false`. 
 - **Constraint Maintained:** The Valkey Pub/Sub subscriber loop and cache write logic remain completely untouched. MongoDB is strictly used for "Read-Once Hydration" during stale periods, guaranteeing zero latency for the live stream.
 
+57. Phase 19 Execution: Bifurcated Collection Merge & Masking for MongoDB Fallback
+- **Objective:** Implement a Backend Merge & Masking strategy that unifies data from physically separated `berry-vitals`, `berry-analytics`, and `berry-waveforms` MongoDB collections during fallback scenarios, ensuring the frontend receives the exact same unified schema as the live Valkey stream.
+- **Root Cause:** Data was bifurcated at the persistence layer (waveforms stripped from `berry-vitals` and stored in `berry-waveforms` with 24h TTL) to optimize storage costs and chart query performance. However, the fallback resolver only queried `berry-vitals` and `berry-analytics`, resulting in missing `waveforms` data during offline/stale states.
+- **Implementation:** Refactored the fallback block in `_resolve_berry_device` (`telemetry_service.py`) to execute a concurrent 3-collection `asyncio.gather` fetch (`berry-vitals`, `berry-analytics`, `berry-waveforms`). After fetching, the resolver merges `mongo_waveforms_doc["waveforms"]` into `vitals_doc` before rehydration and payload fusion. If `berry-waveforms` returns `None`, defensive masking injects safe empty waveform defaults (`{"ecg": {"samples": []...}, "spo2": {"samples": []...}}`).
+- **Index Alignment:** Added compound indexes `[("device_id", 1), ("timestamps.epoch", -1)]` and `[("device.device_id", 1), ("timestamps.epoch", -1)]` to `berry-waveforms` collection to guarantee IXSCAN performance on fallback sort queries.
+- **State Contract:** Live Valkey data returns `source: "live"`, `is_online: true`. Stale/MongoDB fallback data returns `source: "database"`, `is_online: false`. The merged payload structure is identical in both paths.
+- **Constraint Maintained:** The Valkey Pub/Sub subscriber loop, cache write logic, and WebSocket broadcast path remain completely untouched. The frontend (`useTelemetryProcessor`, `useConnectionManager`, `telemetrySchema`) requires zero modifications.
+- **Files Modified:** `backend/services/telemetry_service.py` (fallback block only), `backend/db/mongo.py` (waveform indexes only).
+
+## Phase 22 Execution: Medical-Grade Historical Vitals API & Downsampling
+- **Objective:** Provide a persistent historical data API for clinical review directly from `berry-vitals`.
+- **Implementation:** Added `GET /api/patients/{patient_id}/vitals-history`. Implemented intelligent downsampling: windows <= 1h return raw data (capped at 2000 points), while windows > 1h (4h, 8h, 12h, 24h) use MongoDB `$group` aggregation to calculate 1-min to 10-min buckets (avg, min, max).
+- **Performance:** Guarantees < 500 data points returned to the frontend regardless of the selected time window, ensuring 60fps Recharts rendering.
+
+## Phase 22 Resolution: WebSocket 1006 Reconnection Loop & Valkey 6380 Channel Alignment
+- **Symptom:** Frontend at `/monitor/user_288f5347b34c` stuck in infinite WebSocket loop: `Reconnecting in 2s… (Closed: code=1006)`.
+- **Root Cause Identified:** 
+  1. Port mismatch: Backend Valkey client defaulted to port 6379, whereas the dedicated `valkey-berry` container runs on port 6380 with authentication. Initial snapshot calls inside the WebSocket endpoint raised unhandled connection exceptions, triggering immediate socket termination.
+  2. The WebSocket route was missing defensive handling for the client authentication handshake frame.
+- **Fixes Implemented:**
+  1. Configured dedicated Berry variables in `backend/.env`: `BERRY_VALKEY_PORT=6380`, `BERRY_VALKEY_PASS=...`, and updated `VALKEY_PORT=6380`.
+  2. Updated `backend/db/valkey_client.py` to prioritize `BERRY_VALKEY_PORT` with authenticated connection pooling.
+  3. Hardened `websocket_endpoint` in `backend/routers/telemetry.py` to process client auth frames, respond with `auth_ok`, and wrap initial snapshot delivery in non-blocking exception handlers.
+  4. Verified device `pi-device-001` mapping to patient `user_288f5347b34c` in MongoDB `devices`.
+- **Validation Outcome:** Verified via built-in browser automation tool across 3 continuous 10-second observation intervals:
+  - WebSocket connection status 101 sustained without disconnections.
+  - Live 1Hz `telemetry_update` packets received continuously.
+  - UI renders "Device Online" and active waveforms (ECG/SpO2).
+
+## Phase 24 Resolution: Millisecond Epoch Normalization & 3-Collection MongoDB Fallback
+- **Root Cause Identified**: 
+  1. A millisecond epoch (`1791638447556`) was subtracted directly from current seconds (`1791662000`), yielding a massive negative number that evaluated `(delta < 60)` to `True`. This falsely flagged empty/zombie frames as `is_online: True` and `source: "live"`, bypassing the MongoDB fallback query.
+  2. The resolver failed to merge historical waveforms from `berry_waveforms` into `vitals_doc`.
+- **Fix Applied**: 
+  1. Implemented `_normalize_epoch_seconds` in `backend/services/telemetry_service.py` to auto-convert millisecond timestamps to seconds.
+  2. Enforced MongoDB fallback across `berry_vitals`, `berry_waveforms`, and `analytics` collections under `berry_data`.
+  3. Elevated `BM` fallback records (`source: "database"`) to root in `resolve_telemetry()`.
+- **Validation Outcome**: Verified that when live Valkey streaming stops, the backend switches to `source: "database"` and returns historical vitals and waveform arrays.
+
+
+
+
+

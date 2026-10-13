@@ -156,15 +156,29 @@ async def create_indexes():
             )
 
             # ── Berry Wearable: Waveform Indexes (High-frequency, 24h TTL) ──────
+            # Flat device_id + top-level epoch (for direct epoch queries)
             await berry_db["berry-waveforms"].create_index(
                 [("device_id", 1), ("epoch", -1)],
                 name="berry_waveforms_device_epoch"
             )
+            # ★ NEW: Nested v2.0.0 path index for fallback sort alignment
+            await berry_db["berry-waveforms"].create_index(
+                [("device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_waveforms_flat_device_epoch_fallback",
+                background=True
+            )
+            # ★ NEW: Nested device.device_id path for v2.0.0 schema queries
+            await berry_db["berry-waveforms"].create_index(
+                [("device.device_id", 1), ("timestamps.epoch", -1)],
+                name="berry_waveforms_nested_device_epoch"
+            )
+            # 24-Hour TTL Auto-Purge
             await berry_db["berry-waveforms"].create_index(
                 [("_ttl_at", 1)],
                 expireAfterSeconds=86400,
                 name="berry_waveforms_ttl"
             )
+
 
         logger.info("MongoDB indexes created across all 3 databases")
     except Exception as e:

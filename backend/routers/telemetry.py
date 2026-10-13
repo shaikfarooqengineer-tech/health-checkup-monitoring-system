@@ -20,7 +20,7 @@ from backend.db.valkey_client import valkey_manager
 from backend.core.security import get_current_user
 from backend.core.connection_manager import manager, event_bus
 from backend.services.telemetry_service import (
-    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP, wrap_telemetry_frame
+    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP, wrap_telemetry_frame, get_vitals_history
 )
 
 logger = logging.getLogger(__name__)
@@ -476,3 +476,24 @@ async def get_patient_telemetry_history(
 
     normalized = [normalize_telemetry_point(doc) for doc in reversed(raw_history)]
     return {"success": True, "count": len(normalized), "history": normalized}
+
+
+@router.get("/patients/{patient_id}/vitals-history")
+async def get_patient_vitals_history_endpoint(
+    patient_id: str,
+    request: Request,
+    window: str = Query(default="15m", pattern="^(5m|15m|30m|1h|4h|8h|12h|24h)$"),
+    device_type: str = Query(default="BM"),
+):
+    """
+    Medical-Grade Historical Vitals API.
+    Retrieves persistent telemetry data from berry-vitals with automatic downsampling for windows > 1h.
+    """
+    current_user = await get_current_user(request)
+    if current_user.role != UserRole.SUPERADMIN:
+        target_patient = await db.users.find_one({"user_id": patient_id})
+        if target_patient and target_patient.get("hospital_id") != current_user.hospital_id:
+            raise HTTPException(status_code=403, detail="Unauthorized access to patient history")
+
+    return await get_vitals_history(patient_id=patient_id, window=window, device_type=device_type)
+
