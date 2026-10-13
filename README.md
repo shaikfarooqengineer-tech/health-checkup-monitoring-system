@@ -39,7 +39,7 @@ This system provides a live dashboard for monitoring patient vitals (heart rate,
 4. Create a `.env` file (see [Environment Variables](#environment-variables-setup)).
 5. Start the server:
    ```bash
-   python -m uvicorn backend.server:app --host 0.0.0.0 --port 8000
+   python -m uvicorn backend.server:app --host 0.0.0.0 --port 8002
    ```
 
 ### 2. Frontend Setup
@@ -68,7 +68,7 @@ TELEMETRY_DB_NAME=vitals_monitoring
 CORS_ORIGINS=http://localhost:3000, http://localhost:5173
 
 # Local server port (used by uvicorn; ignored by Vercel)
-PORT=8000
+PORT=8002
 SECURE_COOKIES=false
 
 

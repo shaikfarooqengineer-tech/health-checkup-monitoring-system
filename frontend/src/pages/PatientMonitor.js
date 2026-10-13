@@ -40,6 +40,7 @@ import DeviceCard      from "@/features/patientMonitor/components/DeviceCard";
 import FooterBar       from "@/features/patientMonitor/components/FooterBar";
 import EcgWaveformPanel from "@/features/patientMonitor/components/EcgWaveformPanel";
 import Spo2PlethChart   from "@/features/patientMonitor/components/Spo2PlethChart";
+import HistoricalVitalsChart from "@/features/patientMonitor/components/HistoricalVitalsChart";
 
 // ─── Utility: Cross-Environment Variable Resolver ──────────────────────────
 
@@ -76,7 +77,7 @@ const resolveBackendUrl = () => {
       port === "5173" || 
       port === "8080"
     ) {
-      httpUrl = `${protocol}//${hostname}:8000`; // Points cleanly to local FastAPI backends
+      httpUrl = `${protocol}//${hostname}:8002`; // Points cleanly to local FastAPI backends
     } else {
       httpUrl = window.location.origin;
     }
@@ -201,9 +202,19 @@ export default function PatientMonitor() {
 
   // 7. Active Tab Synchronizer Effect (UNCONDITIONAL)
   useEffect(() => {
-    if (hasBM && !hasSM) setActiveTab("BM");
-    else if (hasSM && !hasBM) setActiveTab("sleep_monitor");
-  }, [hasSM, hasBM]);
+    if (hasBM && !hasSM) {
+      setActiveTab("BM");
+    } else if (hasSM && !hasBM) {
+      setActiveTab("sleep_monitor");
+    } else if (isDual) {
+      // If dual device, automatically activate BM if BM is live and sleep_monitor is not
+      const bmIsLive = assignedDevices.BM?.source === "live";
+      const smIsLive = assignedDevices.sleep_monitor?.source === "live";
+      if (bmIsLive && !smIsLive) {
+        setActiveTab("BM");
+      }
+    }
+  }, [hasSM, hasBM, isDual, assignedDevices]);
 
   // 8. Active Telemetry Scoping (useMemo)
   const activeTelemetry = useMemo(() => {
@@ -254,7 +265,7 @@ export default function PatientMonitor() {
 
   const formattedActiveTime = useMemo(() => {
     return activeLastTelemetry
-      ? new Date(activeLastTelemetry).toUTCString().replace("GMT", "UTC")
+      ? new Date(activeLastTelemetry).toLocaleString()
       : null;
   }, [activeLastTelemetry]);
 
@@ -435,7 +446,7 @@ export default function PatientMonitor() {
             <span>Last Vitals Received: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{formattedActiveTime}</strong></span>
           ) : hasActiveTelemetry ? (
             <div className="flex flex-col gap-0.5 sm:items-end">
-              <span>Last Telemetry: <strong className="text-rose-600 dark:text-rose-400 font-semibold">{relativeAge(activeLastTelemetry)}</strong></span>
+              <span>Last Vitals Received: <strong className="text-rose-600 dark:text-rose-400 font-semibold">{relativeAge(activeLastTelemetry)}</strong></span>
               <span className="text-[10px] text-slate-400">({formattedActiveTime})</span>
             </div>
           ) : (
@@ -543,6 +554,45 @@ export default function PatientMonitor() {
             telemetry={activeTelemetry}
             devices={liveDoc.devices}
           />
+          {/* ── NEW: Medical-Grade Historical Trends Grid ── */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <HistoricalVitalsChart 
+              patientId={targetPatientId} 
+              metric="hr" 
+              title="Heart Rate Trend" 
+              unit="BPM" 
+              color="#EF4444" 
+              domain={[40, 160]} 
+              normalRange={[60, 100]} 
+            />
+            <HistoricalVitalsChart 
+              patientId={targetPatientId} 
+              metric="spo2" 
+              title="Oxygen Saturation (SpO₂)" 
+              unit="%" 
+              color="#3B82F6" 
+              domain={[80, 100]} 
+              normalRange={[94, 100]} 
+            />
+            <HistoricalVitalsChart 
+              patientId={targetPatientId} 
+              metric="rr" 
+              title="Respiratory Rate" 
+              unit="br/min" 
+              color="#10B981" 
+              domain={[0, 40]} 
+              normalRange={[12, 20]} 
+            />
+            <HistoricalVitalsChart 
+              patientId={targetPatientId} 
+              metric="temp" 
+              title="Body Temperature" 
+              unit="°C" 
+              color="#F59E0B" 
+              domain={[35, 39.5]} 
+              normalRange={[36.1, 37.2]} 
+            />
+          </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <EcgWaveformPanel liveDoc={liveDoc} waveHistory={ecgWaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
             <Spo2PlethChart liveDoc={liveDoc} waveHistory={spo2WaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />

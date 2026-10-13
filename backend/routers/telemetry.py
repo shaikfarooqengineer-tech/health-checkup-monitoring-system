@@ -15,12 +15,12 @@ from backend.models import (
     IngestionPayload, DashboardData, Patient, Vitals, RoomStatus,
     DeviceStatus, Alert, SleepQuality, ActivityLevel, UserRole
 )
-from backend.db.mongo import db, telemetry_db
+from backend.db.mongo import db, telemetry_db, berry_db
 from backend.db.valkey_client import valkey_manager
 from backend.core.security import get_current_user
 from backend.core.connection_manager import manager, event_bus
 from backend.services.telemetry_service import (
-    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP, wrap_telemetry_frame
+    resolve_telemetry, normalize_telemetry_point, WINDOW_MAP, wrap_telemetry_frame, get_vitals_history
 )
 
 logger = logging.getLogger(__name__)
@@ -108,7 +108,7 @@ async def ingest_telemetry(data: IngestionPayload):
         vitals_doc = data.payload.copy()
         waveform_data = vitals_doc.pop("waveforms", None)
         
-        tasks = [telemetry_db["berry-vitals"].insert_one(vitals_doc)]
+        tasks = [berry_db["berry-vitals"].insert_one(vitals_doc)]
         
         if waveform_data:
             epoch_val = vitals_doc.get("timestamps", {}).get("epoch") or vitals_doc.get("epoch") or 0
@@ -118,12 +118,12 @@ async def ingest_telemetry(data: IngestionPayload):
                 "_ttl_at": datetime.now(timezone.utc),  # Native datetime for MongoDB TTL
                 "waveforms": waveform_data
             }
-            tasks.append(telemetry_db["berry-waveforms"].insert_one(waveform_doc))
+            tasks.append(berry_db["berry-waveforms"].insert_one(waveform_doc))
             
         asyncio.create_task(asyncio.gather(*tasks))
         
     elif target_collection == "berry-analytics":
-        asyncio.create_task(telemetry_db["berry-analytics"].insert_one(data.payload))
+        asyncio.create_task(berry_db["berry-analytics"].insert_one(data.payload))
     else:
         asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
 
@@ -457,7 +457,7 @@ async def get_patient_telemetry_history(
 
     # 2. SELECT MONGO COLLECTION DYNAMICALLY
     if target_device_type == "BM":
-        history_collection = telemetry_db["berry-vitals"]
+        history_collection = berry_db["berry-vitals"]
     else:
         history_collection = telemetry_db.vitals
 
@@ -476,3 +476,24 @@ async def get_patient_telemetry_history(
 
     normalized = [normalize_telemetry_point(doc) for doc in reversed(raw_history)]
     return {"success": True, "count": len(normalized), "history": normalized}
+
+
+@router.get("/patients/{patient_id}/vitals-history")
+async def get_patient_vitals_history_endpoint(
+    patient_id: str,
+    request: Request,
+    window: str = Query(default="15m", pattern="^(5m|15m|30m|1h|4h|8h|12h|24h)$"),
+    device_type: str = Query(default="BM"),
+):
+    """
+    Medical-Grade Historical Vitals API.
+    Retrieves persistent telemetry data from berry-vitals with automatic downsampling for windows > 1h.
+    """
+    current_user = await get_current_user(request)
+    if current_user.role != UserRole.SUPERADMIN:
+        target_patient = await db.users.find_one({"user_id": patient_id})
+        if target_patient and target_patient.get("hospital_id") != current_user.hospital_id:
+            raise HTTPException(status_code=403, detail="Unauthorized access to patient history")
+
+    return await get_vitals_history(patient_id=patient_id, window=window, device_type=device_type)
+

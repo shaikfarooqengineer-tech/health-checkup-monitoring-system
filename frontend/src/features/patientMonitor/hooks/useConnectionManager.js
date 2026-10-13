@@ -80,7 +80,7 @@ export function isFrameAdvancing(prevEpochs, frame) {
   if (!frame.devices) {
     // Legacy shape: check flat epoch
     if (frame.epoch != null) {
-      if (frame.epoch > (prevEpochs.flat ?? -1)) {
+      if (frame.epoch >= (prevEpochs.flat ?? -1)) {
         nextEpochs.flat = frame.epoch;
         advancing = true;
       }
@@ -96,13 +96,13 @@ export function isFrameAdvancing(prevEpochs, frame) {
     let bmAdvancing = false;
 
     if (sm && sm.epoch != null) {
-      if (sm.epoch > (prevEpochs.sleep_monitor ?? -1)) {
+      if (sm.epoch >= (prevEpochs.sleep_monitor ?? -1)) {
         nextEpochs.sleep_monitor = sm.epoch;
         smAdvancing = true;
       }
     }
     if (bm && bm.epoch != null) {
-      if (bm.epoch > (prevEpochs.BM ?? -1)) {
+      if (bm.epoch >= (prevEpochs.BM ?? -1)) {
         nextEpochs.BM = bm.epoch;
         bmAdvancing = true;
       }
