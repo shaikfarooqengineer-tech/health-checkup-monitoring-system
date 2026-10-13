@@ -1251,7 +1251,8 @@ Continuous 1Hz WebSocket frames (`type: "telemetry_update"`) now reach the front
 
 ## Phase 18 Root Cause Resolution: Dual-Device Root Promotion & Non-Blocking Pub/Sub Broadcast
 - **Root Cause Verified:** Dual-device patient envelopes were defaulting root source to "empty" from inactive sleep monitor devices, causing frontend hooks to reject frames. Periodic Topic B analytics missing in Valkey was causing sub-resolvers to execute blocking queries against MongoDB on every 1 Hz vitals frame. Unhandled exceptions in async publish tasks caused silent loop death.
-- **Resolution Applied:** Refactored esolve_telemetry() to dynamically promote active streaming devices (BM) to the root envelope. Bypassed cold MongoDB queries in _resolve_berry_device() when 1 Hz vitals exist in Valkey. Protected _resolve_and_publish with exception logging.
+- **Resolution Applied:** Refactored 
+esolve_telemetry() to dynamically promote active streaming devices (BM) to the root envelope. Bypassed cold MongoDB queries in _resolve_berry_device() when 1 Hz vitals exist in Valkey. Protected _resolve_and_publish with exception logging.
 
 ## Phase 19 Root Cause Resolution: Pure Valkey RAM Real-Time Streaming (MongoDB Fallback Disabled in Hot Path)
 - **Root Cause Verified:** Previous attempts to integrate MongoDB fallback into the 1Hz real-time resolution path caused event loop blocking, silent coroutine deaths, and root envelope overwrites (defaulting to "empty" from inactive sleep monitors), which caused the frontend to reject live frames.
