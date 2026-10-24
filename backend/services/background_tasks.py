@@ -238,15 +238,21 @@ async def valkey_telemetry_subscriber():
                                             ex=86400 
                                         )
                         
+                        target_pid = (
+                            payload.get("patient", {}).get("patient_id")
+                            or payload.get("stream_auth", {}).get("patient_id")
+                        )
+                        assigned_pid = routing_info.get("patient_id") if routing_info else None
+                        patient_id = assigned_pid or target_pid
+
                         # 6. Route instantly to WebSocket memory
-                        if routing_info:
-                            patient_id = routing_info["patient_id"]
+                        if patient_id:
                             async def _resolve_and_publish(pid):
                                 try:
                                     resolved_payload = await resolve_telemetry(pid)
                                     await event_bus.publish(pid, wrap_telemetry_frame(pid, resolved_payload))
                                 except Exception as ex:
-                                    logger.error(f"Error publishing telemetry frame for patient {pid}: {ex}", exc_info=True)
+                                    logger.error(f"Error publishing live telemetry frame for {pid}: {ex}")
                             asyncio.create_task(_resolve_and_publish(patient_id))
                             
                     except Exception as e:

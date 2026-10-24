@@ -14,7 +14,7 @@
 //   - Resilient, cross-env environment variable resolver
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useLayoutEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { WifiOff, RefreshCw, Radio } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -151,7 +151,8 @@ export default function PatientMonitor() {
   } = useTelemetryProcessor();
 
   // 4. UI State Hooks (ALWAYS CALLED UNCONDITIONALLY)
-  const [activeTab, setActiveTab] = useState("sleep_monitor");
+  const [activeTab, setActiveTab] = useState(() => "BM");
+  const initialTabSetRef = useRef(false);
   const [timeWindow, setTimeWindow] = useState("1h");
 
   // 5. Effects & Callback Hooks (ALWAYS CALLED UNCONDITIONALLY)
@@ -160,7 +161,7 @@ export default function PatientMonitor() {
   }, [rawIncomingDoc, processDoc]);
 
   // Wire: connection manager → telemetry processor (Instantaneous callback ref loop)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (onDocReceived) {
       onDocReceived.current = processDoc;
     }
@@ -186,6 +187,33 @@ export default function PatientMonitor() {
     return () => { active = false; };
   }, [targetPatientId, initializeHistory]);
 
+  // Initial hydration fallback: recover the first telemetry document if the
+  // WebSocket authenticates before its initial snapshot reaches the callback.
+  useEffect(() => {
+    if (!targetPatientId || liveDoc) return undefined;
+    let active = true;
+
+    const hydrateFromDashboard = async () => {
+      try {
+        const res = await authFetch(
+          `${BACKEND_URL}/api/dashboard-stream?patient_id=${encodeURIComponent(targetPatientId)}`
+        );
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (data && data.source !== "empty") processDoc(data);
+      } catch (err) {
+        if (active) console.warn("Initial telemetry hydration unavailable:", err);
+      }
+    };
+
+    hydrateFromDashboard();
+    const retryTimer = setInterval(hydrateFromDashboard, 3000);
+    return () => {
+      active = false;
+      clearInterval(retryTimer);
+    };
+  }, [targetPatientId, liveDoc, processDoc]);
+
   // 6. Device Capability Derivations (useMemo)
   const assignedDevices = useMemo(() => liveDoc?.devices || {}, [liveDoc?.devices]);
   const hasSM = useMemo(() => {
@@ -202,19 +230,21 @@ export default function PatientMonitor() {
 
   // 7. Active Tab Synchronizer Effect (UNCONDITIONAL)
   useEffect(() => {
+    if (initialTabSetRef.current) return;
+    if (!liveDoc) return;
     if (hasBM && !hasSM) {
       setActiveTab("BM");
+      initialTabSetRef.current = true;
     } else if (hasSM && !hasBM) {
       setActiveTab("sleep_monitor");
+      initialTabSetRef.current = true;
     } else if (isDual) {
-      // If dual device, automatically activate BM if BM is live and sleep_monitor is not
-      const bmIsLive = assignedDevices.BM?.source === "live";
-      const smIsLive = assignedDevices.sleep_monitor?.source === "live";
-      if (bmIsLive && !smIsLive) {
+      if (assignedDevices.BM?.source === "live" || assignedDevices.BM?.is_online) {
         setActiveTab("BM");
+        initialTabSetRef.current = true;
       }
     }
-  }, [hasSM, hasBM, isDual, assignedDevices]);
+  }, [hasSM, hasBM, isDual, assignedDevices, liveDoc]);
 
   // 8. Active Telemetry Scoping (useMemo)
   const activeTelemetry = useMemo(() => {

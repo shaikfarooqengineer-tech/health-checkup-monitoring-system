@@ -207,9 +207,15 @@ async def websocket_endpoint(
 
     await manager.connect_patient(target_patient_id, websocket)
 
+    # DEFENSIVE INITIAL SNAPSHOT (Never let snapshot failure drop the socket with 1006)
     try:
         initial_snapshot = await resolve_telemetry(target_patient_id)
-        await websocket.send_json(wrap_telemetry_frame(target_patient_id, initial_snapshot))
+        if initial_snapshot:
+            await websocket.send_json(wrap_telemetry_frame(target_patient_id, initial_snapshot))
+    except Exception as snap_err:
+        logger.warning(f"Non-fatal initial snapshot failure for {target_patient_id}: {snap_err}")
+
+    try:
 
         while True:
             raw = await websocket.receive_text()

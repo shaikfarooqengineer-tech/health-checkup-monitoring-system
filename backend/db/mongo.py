@@ -130,11 +130,13 @@ async def create_indexes():
             )
             
             # PHASE 1 OPTIMIZATION: Single-Scan Fallback Index
-            await berry_db["berry-vitals"].create_index(
-                [("device_id", 1), ("timestamps.epoch", -1)],
-                name="berry_vitals_flat_device_epoch_fallback",
-                background=True
-            )
+            try:
+                await berry_db["berry-vitals"].create_index(
+                    [("device_id", 1), ("timestamps.epoch", -1)],
+                    name="idx_berry_vitals_device_epoch"
+                )
+            except Exception as idx_err:
+                logger.debug(f"Index creation notice for berry_vitals: {idx_err}")
 
             # ── Berry Wearable: Clinical Analytics Indexes (Event-driven) ───────
             await berry_db["berry-analytics"].create_index(
@@ -149,11 +151,14 @@ async def create_indexes():
                 [("clinical.news2.total_score", -1)],
                 name="berry_analytics_news2_score"
             )
-            await berry_db["berry-analytics"].create_index(
-                [("device_id", 1), ("timestamps.epoch", -1)],
-                name="berry_analytics_flat_device_epoch_fallback",
-                background=True
-            )
+            try:
+                await berry_db["berry-analytics"].create_index(
+                    [("device_id", 1), ("timestamps.epoch", -1)],
+                    name="berry_analytics_flat_device_epoch_fallback",
+                    background=True
+                )
+            except Exception as idx_err:
+                logger.debug(f"Index creation notice for berry_analytics: {idx_err}")
 
             # ── Berry Wearable: Waveform Indexes (High-frequency, 24h TTL) ──────
             # Flat device_id + top-level epoch (for direct epoch queries)
@@ -162,11 +167,14 @@ async def create_indexes():
                 name="berry_waveforms_device_epoch"
             )
             # ★ NEW: Nested v2.0.0 path index for fallback sort alignment
-            await berry_db["berry-waveforms"].create_index(
-                [("device_id", 1), ("timestamps.epoch", -1)],
-                name="berry_waveforms_flat_device_epoch_fallback",
-                background=True
-            )
+            try:
+                await berry_db["berry-waveforms"].create_index(
+                    [("device_id", 1), ("timestamps.epoch", -1)],
+                    name="berry_waveforms_flat_device_epoch_fallback",
+                    background=True
+                )
+            except Exception as idx_err:
+                logger.debug(f"Index creation notice for berry_waveforms: {idx_err}")
             # ★ NEW: Nested device.device_id path for v2.0.0 schema queries
             await berry_db["berry-waveforms"].create_index(
                 [("device.device_id", 1), ("timestamps.epoch", -1)],

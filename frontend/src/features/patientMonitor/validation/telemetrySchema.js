@@ -13,20 +13,34 @@ import { z } from "zod";
  * offline fallback/empty packets without discarding validation runs.
  */
 // ─── NEW: v2.0.0 Nested Sub-Schemas ───────────────────────────────────────
+const WaveformTimingSchema = z.object({
+  window_start_ms: z.number().nullable().optional(),
+  window_end_ms: z.number().nullable().optional(),
+  window_duration_ms: z.number().nullable().optional(),
+  sample_duration_ms: z.number().nullable().optional(),
+  source_age_ms: z.number().nullable().optional(),
+  stale: z.boolean().nullable().optional(),
+  rate_basis: z.string().nullable().optional(),
+  rate_observation_seconds: z.number().nullable().optional(),
+  observed_delivery_rate_hz: z.number().nullable().optional(),
+  rate_mismatch: z.boolean().nullable().optional(),
+}).passthrough().optional();
+
 const WaveformChannelSchema = z.object({
-  sample_rate_hz: z.number().optional(),
-  samples: z.array(z.union([z.number(), z.string()])).optional(), // Handles ADC ints or stringified numbers
-  sample_count: z.number().optional(),
-  sequence_start: z.number().optional(),
-  sequence_end: z.number().optional(),
+  sample_rate_hz: z.number().nullable().optional(),
+  samples: z.array(z.union([z.number(), z.string()])).nullable().optional(), // Handles ADC ints or stringified numbers
+  sample_count: z.number().nullable().optional(),
+  sequence_start: z.number().nullable().optional(),
+  sequence_end: z.number().nullable().optional(),
   gaps: z.array(z.any()).optional(),
-  batch_timestamp_ms: z.number().optional(),
-  freeze_threshold_ms: z.number().optional(),
-  gain: z.number().optional(),
-  units: z.string().optional(),
-  adc_resolution_bits: z.number().optional(),
-  lead_off: z.boolean().optional(),
-  probe_off: z.boolean().optional(),
+  batch_timestamp_ms: z.number().nullable().optional(),
+  freeze_threshold_ms: z.number().nullable().optional(),
+  gain: z.number().nullable().optional(),
+  units: z.string().nullable().optional(),
+  adc_resolution_bits: z.number().nullable().optional(),
+  lead_off: z.boolean().nullable().optional(),
+  probe_off: z.boolean().nullable().optional(),
+  timing: WaveformTimingSchema,
 }).passthrough();
 
 const VitalsMetricsSchema = z.object({
@@ -75,7 +89,10 @@ const BerryDeviceSchema = z.object({
   timestamps: z.any().optional(),
   signal_quality: z.any().optional(),
   vitals: z.any().optional(),
-  waveforms: z.any().optional(),
+  waveforms: z.object({
+    ecg: WaveformChannelSchema.optional(),
+    spo2: WaveformChannelSchema.optional(),
+  }).passthrough().optional(),
   clinical: z.any().optional(),
   triggers_alarms: z.any().optional(),
   metadata: z.any().optional(),
