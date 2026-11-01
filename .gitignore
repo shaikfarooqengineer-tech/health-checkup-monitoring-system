@@ -98,3 +98,18 @@ frontend/node_modules/.cache/default-development/0.pack
 # Environment files
 *.env
 *.env
+
+
+**/test.py
+test.py
+tests.py
+test_api.py
+test_mongo.py
+test_parse.py
+test_sub.py
+*.txt
+
+*.claude
+*.cursor
+
+tests/
