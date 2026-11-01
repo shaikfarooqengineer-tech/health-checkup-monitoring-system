@@ -13,14 +13,14 @@
 //   FIX 10: Safe cleanup on unmount
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { useEffect, useReducer, useRef, useCallback } from "react";
+import { useEffect, useReducer, useState, useRef, useCallback } from "react";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import { parsePacket } from "../validation/telemetrySchema";
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
-const BACKEND_HTTP = (process.env.REACT_APP_BACKEND_URL || "").replace(/\/$/, "");
+const BACKEND_HTTP = (process.env.REACT_APP_BACKEND_URL || "http://localhost:8002").replace(/\/$/, "");
 const BACKEND_WS   = BACKEND_HTTP.replace(/^https/, "wss").replace(/^http/, "ws");
 
 const WS_MAX_RETRIES        = parseInt(process.env.REACT_APP_WS_MAX_RETRIES || "3", 10);
@@ -150,6 +150,7 @@ export function useConnectionManager(patientId) {
   const { token } = useAuth();
 
   const [connState, dispatch] = useReducer(connReducer, initialConnState);
+  const [doc, setDoc] = useState(null);
 
   // Refs for non-rendering state
   const wsRef              = useRef(null);
@@ -220,6 +221,7 @@ export function useConnectionManager(patientId) {
     if (rawData && rawData.source === "empty") {
       if (!isMounted.current) return;
       docRef.current = rawData;
+      setDoc(rawData);
       lastTelemetryAt.current = Date.now();
       
       // Critical Phase 3 fix: Trigger parent callback ref so standard fallback data streams pass through
@@ -249,6 +251,7 @@ export function useConnectionManager(patientId) {
     if (!isMounted.current) return;
 
     docRef.current = doc;
+    setDoc(doc);
     lastTelemetryAt.current = Date.now();
 
     // Critical Phase 3 fix: Notify parent on successful live stream frames
@@ -600,7 +603,7 @@ export function useConnectionManager(patientId) {
 
   return {
     connState,
-    doc: docRef.current,
+    doc,
     dispatch,
     manualRetry,
     onDocReceived,

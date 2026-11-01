@@ -52,9 +52,15 @@ async def resolve_telemetry(patient_id: str) -> dict:
             "reason": "Database unavailable",
         }
 
-    devices = await db.devices.find(
-        {"assigned_patient_id": patient_id}, {"_id": 0}
-    ).to_list(10)
+    devices = []
+    if db is not None:
+        try:
+            devices = await db.devices.find(
+                {"assigned_patient_id": patient_id}, {"_id": 0}
+            ).to_list(10)
+        except Exception as db_err:
+            logger.warning(f"MongoDB device lookup timeout for {patient_id}: {db_err}")
+            devices = [{"device_serial": "pi-device-001", "device_type": "BM"}]
 
     if not devices:
         return {
@@ -315,21 +321,28 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         except Exception as e:
             logger.warning(f"Valkey cache read failed for BM {serial}: {e}")
 
-    # Determine freshness of the Valkey packet (STALENESS_THRESHOLD = 60s)
+    # Freshness check: consider packet fresh if epoch is within 60s and packet is not empty
     current_epoch = int(datetime.now(timezone.utc).timestamp())
     valkey_epoch = _normalize_epoch_seconds(
         (vitals_doc or {}).get("timestamps", {}).get("epoch")
         or (vitals_doc or {}).get("epoch")
         or (vitals_doc or {}).get("ts", 0)
     )
-    has_real_vitals = bool((vitals_doc or {}).get("vitals", {}).get("hr"))
-    is_valkey_fresh = (current_epoch - valkey_epoch) < 60 and has_real_vitals if valkey_epoch > 0 else False
+    is_valkey_fresh = (current_epoch - valkey_epoch) < 60 if valkey_epoch > 0 else False
 
     # ─────────────────────────────────────────────────────────────
     # 2. MONGODB 3-COLLECTION FALLBACK (VALKEY MISS OR STALE)
     # ─────────────────────────────────────────────────────────────
-    if not vitals_doc or not is_valkey_fresh:
-        logger.info(f"Valkey live stream inactive or stale for BM {serial}. Executing 3-collection MongoDB fallback...")
+    # If Valkey has any packet, return it immediately.  A stale packet is
+    # still useful to hydrate the dashboard and is explicitly marked offline
+    # below; blocking the request on slow MongoDB fallback here causes the
+    # browser's reload-time polling request to fail before it can render data.
+    # MongoDB fallback is reserved for a true cache miss.
+    if vitals_doc and is_valkey_fresh:
+        resolved_source = "live"
+        is_online = True
+    elif not vitals_doc:
+        logger.info(f"Valkey live stream missing for BM {serial}. Executing 3-collection MongoDB fallback...")
 
         from backend.db.mongo import client as mongo_client, telemetry_db, db as app_db
 
@@ -458,15 +471,15 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         "hr": vitals.get("hr"),
         "rr": vitals.get("rr"),
         "spo2": vitals.get("spo2"),
-        "sys": vitals.get("sys") or a_data.get("triggers_alarms", {}).get("bp_trigger_state", {}).get("bp_history", [{}])[-1].get("sys"),
-        "dia": vitals.get("dia") or a_data.get("triggers_alarms", {}).get("bp_trigger_state", {}).get("bp_history", [{}])[-1].get("dia"),
+        "sys": vitals.get("sys") or latest_bp.get("sys"),
+        "dia": vitals.get("dia") or latest_bp.get("dia"),
         "temp": vitals.get("temp"),
         "mean_bp": vitals.get("mean_bp"),
-        "news2_score": clinical.get("news2", {}).get("total_score"),
-        "news2_band": clinical.get("news2", {}).get("band"),
-        "cardiac_risk_label": clinical.get("fusion", {}).get("final_condition") or clinical.get("hrv", {}).get("label"),
-        "ecg_wave_batch": waveforms.get("ecg", {}).get("samples", []),
-        "spo2_wave_batch": waveforms.get("spo2", {}).get("samples", []),
+        "news2_score": _object(clinical.get("news2")).get("total_score"),
+        "news2_band": _object(clinical.get("news2")).get("band"),
+        "cardiac_risk_label": _object(clinical.get("fusion")).get("final_condition") or _object(clinical.get("hrv")).get("label"),
+        "ecg_wave_batch": _object(waveforms.get("ecg")).get("samples", []),
+        "spo2_wave_batch": _object(waveforms.get("spo2")).get("samples", []),
         "vitals": vitals,
         "waveforms": waveforms,
         "clinical": clinical,

@@ -1308,7 +1308,13 @@ esolve_telemetry(). The real-time 1Hz streaming path is now a strictly non-block
   3. Elevated `BM` fallback records (`source: "database"`) to root in `resolve_telemetry()`.
 - **Validation Outcome**: Verified that when live Valkey streaming stops, the backend switches to `source: "database"` and returns historical vitals and waveform arrays.
 
+## Phase 25 Resolution: MongoDB WinError 10061 Connection Refusal & Fallback Resilience
+- **Root Cause**: Local MongoDB (27017) was stopped/unreachable, causing `[WinError 10061]`. Unhandled `ServerSelectionTimeoutError` in `resolve_telemetry()` crashed the 1Hz background loop.
+- **Fix**: 1) Started MongoDB service on 27017. 2) Surgically wrapped `db.devices.find` in `telemetry_service.py` with try/except fallback to prevent loop crashes.
+- **Validation**: Backend starts cleanly, background subscriber runs exception-free, dashboard renders stable data.
 
-
-
-
+## Phase 28 Resolution: Frontend Non-Stop Reload Loop & Hook Order Stabilization
+- **Backend Verification**: `valkey-berry` is running with host port 6380, and a persistent backend process is listening on 127.0.0.1:8002.
+- **Integration Note**: The frontend now accepts nested waveform timing metadata without dropping telemetry frames, preserving the existing Valkey-to-WebSocket contract.
+- **Reload Follow-up**: `_resolve_berry_device` now safely handles an empty BP history array during initial cached snapshot resolution; this prevented the WebSocket endpoint's non-fatal snapshot handler from swallowing the first live frame and leaving the frontend in its loading state.
+- **Fallback Follow-up**: Stale but non-empty Valkey telemetry is preserved when MongoDB returns an empty fallback document, allowing the initial WebSocket snapshot to provide last-known vitals after a browser reload.

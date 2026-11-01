@@ -500,6 +500,13 @@ ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggere
 - **Fix Applied**: Updated `telemetrySchema.js` to define `iso_timestamp: z.string().nullable().optional()`, along with all vital and epoch fields.
 - **Validation Outcome**: Verified in browser DevTools that incoming WebSocket fallback frames pass validation, populating `liveDoc` and rendering "Device Offline - Showing Last Known Vitals" with active historical vitals.
 
+## Phase 28 Resolution: Frontend Non-Stop Reload Loop & Hook Order Stabilization
+- **Root Cause Verified**: `PatientMonitor.js` needed stable one-way tab initialization while live device capability snapshots changed during streaming; hooks remain unconditional before all render guards.
+- **Resolution Applied**: Added ref-guarded BM-first tab initialization, defensive bounded waveform accumulation, and tolerant nested waveform timing metadata in the telemetry schema.
+- **Verification**: Valkey was confirmed on port 6380 and the backend listener on port 8002. After a clean reload and live 1 Hz BM frames, three consecutive 10-second gates showed `Live`, `Device Online`, changing vitals, and mounted `Live ECG Waveform [BM]` / `Live SpO2 Plethysmograph [BM]` panels with no new React or Zod errors.
+- **Reload Follow-up**: Initial cached frames also contained nullable waveform metadata, so `batch_timestamp_ms`, `lead_off`, and `probe_off` are explicitly nullable. The reload path was re-tested during a continuous 1 Hz stream and recovered directly into the BM dashboard after a full window reload.
+- **Final Reload Fix**: `useConnectionManager` now exposes the validated document through React state as well as its ref, guaranteeing a render even if the callback ref is not ready during the first WebSocket snapshot. A full reload followed by a 34-second pause rendered cached BM vitals and both waveform panels; when no new hardware frame arrived, the UI correctly changed to `Data Stale` without returning to the loading shell.
+
 
 
 

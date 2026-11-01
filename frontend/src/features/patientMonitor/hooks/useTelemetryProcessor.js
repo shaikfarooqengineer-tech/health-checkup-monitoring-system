@@ -221,12 +221,18 @@ export function useTelemetryProcessor() {
 
     // ── Waveform history (Supports nested v2.0.0 schema and flattened keys) ──
     const ecgSamples = newDoc.devices?.BM?.waveforms?.ecg?.samples || newDoc.devices?.BM?.ecg_wave_batch;
-    if (ecgSamples && Array.isArray(ecgSamples)) {
-      setEcgWaveHistory(prev => [...prev, ...ecgSamples].slice(-WAVE_MAX_POINTS));
+    if (Array.isArray(ecgSamples) && ecgSamples.length > 0) {
+      setEcgWaveHistory(prev => {
+        const next = [...prev, ...ecgSamples];
+        return next.length > WAVE_MAX_POINTS ? next.slice(-WAVE_MAX_POINTS) : next;
+      });
     }
     const spo2Samples = newDoc.devices?.BM?.waveforms?.spo2?.samples || newDoc.devices?.BM?.spo2_wave_batch;
-    if (spo2Samples && Array.isArray(spo2Samples)) {
-      setSpo2WaveHistory(prev => [...prev, ...spo2Samples].slice(-WAVE_MAX_POINTS));
+    if (Array.isArray(spo2Samples) && spo2Samples.length > 0) {
+      setSpo2WaveHistory(prev => {
+        const next = [...prev, ...spo2Samples];
+        return next.length > WAVE_MAX_POINTS ? next.slice(-WAVE_MAX_POINTS) : next;
+      });
     }
 
     // ── Alert derivation from flag transitions ───────────────────────────
