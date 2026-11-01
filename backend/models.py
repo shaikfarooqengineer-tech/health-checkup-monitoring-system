@@ -462,7 +462,7 @@ class TriggersAlarmsData(BaseModel):
 class UnifiedBerryTelemetryPayload(BaseModel):
     """
     v2.0.0 Dual-Topic Unified Telemetry Schema.
-    Validates both Topic A (berry-vitals) and Topic B (analytics) payloads.
+    Validates both Topic A (berry_vitals) and Topic B (analytics) payloads.
     """
     model_config = ConfigDict(extra="ignore")
     
