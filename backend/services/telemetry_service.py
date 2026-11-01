@@ -380,12 +380,7 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
                     return_exceptions=True
                 )
 
-                if isinstance(mongo_vitals, dict) and (
-                    mongo_vitals.get("vitals")
-                    or mongo_vitals.get("hr") is not None
-                    or mongo_vitals.get("spo2") is not None
-                    or mongo_vitals.get("waveforms")
-                ):
+                if isinstance(mongo_vitals, dict):
                     vitals_doc = mongo_vitals
                 if isinstance(mongo_analytics, dict):
                     analytics_doc = mongo_analytics
@@ -444,21 +439,13 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
             }
         }
 
-    # Cache/Mongo documents are produced by multiple firmware versions.  A
-    # field may be absent, null, or a scalar while the rest of the packet is
-    # valid.  Normalize every nested section before flattening so one malformed
-    # optional section cannot turn the dashboard endpoint into a 500.
-    v_data = vitals_doc if isinstance(vitals_doc, dict) else {}
-    a_data = analytics_doc if isinstance(analytics_doc, dict) else {}
-
-    def _object(value):
-        return value if isinstance(value, dict) else {}
-
-    vitals = _object(v_data.get("vitals"))
-    waveforms = _object(v_data.get("waveforms"))
-    clinical = _object(a_data.get("clinical") or v_data.get("clinical"))
-    timestamps = _object(v_data.get("timestamps") or a_data.get("timestamps"))
-    device_info = _object(v_data.get("device") or a_data.get("device"))
+    v_data = vitals_doc or {}
+    a_data = analytics_doc or {}
+    vitals = v_data.get("vitals", {})
+    waveforms = v_data.get("waveforms", {})
+    clinical = a_data.get("clinical") or v_data.get("clinical", {})
+    timestamps = v_data.get("timestamps") or a_data.get("timestamps", {})
+    device_info = v_data.get("device") or a_data.get("device", {})
 
     epoch = _normalize_epoch_seconds(timestamps.get("epoch") or v_data.get("epoch") or v_data.get("ts", 0))
     is_online = (current_epoch - epoch) < 60 if epoch > 0 else False
@@ -469,12 +456,6 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         or timestamps.get("timestamp") 
         or (datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat() if epoch > 0 else None)
     )
-    triggers_alarms = _object(a_data.get("triggers_alarms") or v_data.get("triggers_alarms"))
-    bp_trigger_state = _object(triggers_alarms.get("bp_trigger_state"))
-    bp_history = bp_trigger_state.get("bp_history") or []
-    if not isinstance(bp_history, list):
-        bp_history = []
-    latest_bp = _object(bp_history[-1]) if bp_history else {}
 
     return {
         "device_id": serial,
@@ -503,8 +484,8 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         "waveforms": waveforms,
         "clinical": clinical,
         "signal_quality": v_data.get("signal_quality", {}),
-        "triggers_alarms": triggers_alarms,
-        "metadata": _object(v_data.get("metadata"))
+        "triggers_alarms": a_data.get("triggers_alarms") or v_data.get("triggers_alarms", {}),
+        "metadata": v_data.get("metadata", {})
     }
 
 
