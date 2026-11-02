@@ -442,6 +442,13 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
     clinical = a_data.get("clinical") or v_data.get("clinical", {})
     timestamps = v_data.get("timestamps") or a_data.get("timestamps", {})
     device_info = v_data.get("device") or a_data.get("device", {})
+    v_data = vitals_doc or {}
+    a_data = analytics_doc or {}
+    vitals = v_data.get("vitals", {})
+    waveforms = v_data.get("waveforms", {})
+    clinical = a_data.get("clinical") or v_data.get("clinical", {})
+    timestamps = v_data.get("timestamps") or a_data.get("timestamps", {})
+    device_info = v_data.get("device") or a_data.get("device", {})
 
     epoch = _normalize_epoch_seconds(timestamps.get("epoch") or v_data.get("epoch") or v_data.get("ts", 0))
     is_online = (current_epoch - epoch) < 60 if epoch > 0 else False
