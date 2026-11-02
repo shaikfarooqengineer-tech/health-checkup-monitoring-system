@@ -333,16 +333,12 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
     # ─────────────────────────────────────────────────────────────
     # 2. MONGODB 3-COLLECTION FALLBACK (VALKEY MISS OR STALE)
     # ─────────────────────────────────────────────────────────────
-    # If Valkey has any packet, return it immediately.  A stale packet is
-    # still useful to hydrate the dashboard and is explicitly marked offline
-    # below; blocking the request on slow MongoDB fallback here causes the
-    # browser's reload-time polling request to fail before it can render data.
-    # MongoDB fallback is reserved for a true cache miss.
+    # If Valkey has fresh live data, do NOT trigger MongoDB fallback
     if vitals_doc and is_valkey_fresh:
         resolved_source = "live"
         is_online = True
-    elif not vitals_doc:
-        logger.info(f"Valkey live stream missing for BM {serial}. Executing 3-collection MongoDB fallback...")
+    elif not vitals_doc or not is_valkey_fresh:
+        logger.info(f"Valkey live stream inactive or stale for BM {serial}. Executing 3-collection MongoDB fallback...")
 
         from backend.db.mongo import client as mongo_client, telemetry_db, db as app_db
 
@@ -446,6 +442,13 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
     clinical = a_data.get("clinical") or v_data.get("clinical", {})
     timestamps = v_data.get("timestamps") or a_data.get("timestamps", {})
     device_info = v_data.get("device") or a_data.get("device", {})
+    v_data = vitals_doc or {}
+    a_data = analytics_doc or {}
+    vitals = v_data.get("vitals", {})
+    waveforms = v_data.get("waveforms", {})
+    clinical = a_data.get("clinical") or v_data.get("clinical", {})
+    timestamps = v_data.get("timestamps") or a_data.get("timestamps", {})
+    device_info = v_data.get("device") or a_data.get("device", {})
 
     epoch = _normalize_epoch_seconds(timestamps.get("epoch") or v_data.get("epoch") or v_data.get("ts", 0))
     is_online = (current_epoch - epoch) < 60 if epoch > 0 else False
@@ -456,6 +459,10 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         or timestamps.get("timestamp") 
         or (datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat() if epoch > 0 else None)
     )
+
+    # ✅ FIX: Safely extract the last BP reading to prevent IndexError on empty lists
+    bp_history = a_data.get("triggers_alarms", {}).get("bp_trigger_state", {}).get("bp_history")
+    last_bp = bp_history[-1] if isinstance(bp_history, list) and len(bp_history) > 0 else {}
 
     return {
         "device_id": serial,
@@ -471,15 +478,16 @@ async def _resolve_berry_device(device: Union[dict, str]) -> dict:
         "hr": vitals.get("hr"),
         "rr": vitals.get("rr"),
         "spo2": vitals.get("spo2"),
-        "sys": vitals.get("sys") or latest_bp.get("sys"),
-        "dia": vitals.get("dia") or latest_bp.get("dia"),
+        # ✅ FIX: Use the safely extracted last_bp dictionary
+        "sys": vitals.get("sys") or last_bp.get("sys"),
+        "dia": vitals.get("dia") or last_bp.get("dia"),
         "temp": vitals.get("temp"),
         "mean_bp": vitals.get("mean_bp"),
-        "news2_score": _object(clinical.get("news2")).get("total_score"),
-        "news2_band": _object(clinical.get("news2")).get("band"),
-        "cardiac_risk_label": _object(clinical.get("fusion")).get("final_condition") or _object(clinical.get("hrv")).get("label"),
-        "ecg_wave_batch": _object(waveforms.get("ecg")).get("samples", []),
-        "spo2_wave_batch": _object(waveforms.get("spo2")).get("samples", []),
+        "news2_score": clinical.get("news2", {}).get("total_score"),
+        "news2_band": clinical.get("news2", {}).get("band"),
+        "cardiac_risk_label": clinical.get("fusion", {}).get("final_condition") or clinical.get("hrv", {}).get("label"),
+        "ecg_wave_batch": waveforms.get("ecg", {}).get("samples", []),
+        "spo2_wave_batch": waveforms.get("spo2", {}).get("samples", []),
         "vitals": vitals,
         "waveforms": waveforms,
         "clinical": clinical,
