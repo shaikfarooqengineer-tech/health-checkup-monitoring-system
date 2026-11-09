@@ -34,112 +34,63 @@ router = APIRouter(tags=["telemetry"])
 
 @router.post("/telemetry/ingest", status_code=202)
 async def ingest_telemetry(data: IngestionPayload):
-    """Direct high-speed HTTP telemetry ingest endpoint with dedicated BM routing."""
-    if db is None or telemetry_db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
-
-    # ── 0. MQTT ENVELOPE UNWRAPPING (Schema Shock Absorber) ──
-    raw_payload = data.payload
-    if isinstance(raw_payload, dict) and "payload" in raw_payload and ("qos" in raw_payload or "retain" in raw_payload):
-        inner = raw_payload.get("payload")
-        if isinstance(inner, str):
+    """202 means idempotent Mongo persistence AND durable stream acceptance."""
+    from backend.services.stream_contract import normalize, identity, aliases, assigned, serial, event_id
+    from backend.services.persistence import bifurcate_berry_payload
+    from backend.db.valkey_client import channel_for
+    if db is None:
+        raise HTTPException(503, "Assignment database unavailable")
+    raw, topic = data.payload, ""
+    if "payload" in raw:
+        topic = raw.get("topic", "")
+        raw = raw["payload"]
+        if isinstance(raw, str):
             try:
-                inner = json.loads(inner)
-            except json.JSONDecodeError:
-                inner = raw_payload
-        
-        # Extract device_serial from MQTT topic if missing at root
-        if not data.device_serial:
-            mqtt_topic = inner.get("topic", "")
-            parts = mqtt_topic.split("/")
-            if len(parts) >= 2:
-                data.device_serial = parts[1]
-                
-        # Extract collection/event_type if missing
-        if not data.collection:
-            data.collection = inner.get("event_type") or "berry-vitals"
-            
-        data.payload = inner
-
-    if not data.device_serial:
-        raise HTTPException(status_code=400, detail="device_serial could not be resolved from payload")
-
+                raw = json.loads(raw)
+            except ValueError:
+                raise HTTPException(400, "Invalid telemetry JSON")
+    try:
+        payload = normalize(raw, topic)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+    monitor, _, _, _ = identity(payload)
+    if data.device_serial and serial(data.device_serial) != monitor:
+        raise HTTPException(409, "Payload monitor differs from ingestion device")
     device = await db.devices.find_one(
-        {"device_serial": data.device_serial},
-        {"_id": 0, "assigned_patient_id": 1, "device_type": 1}
-    )
-    patient_id = device.get("assigned_patient_id") if device else None
-    device_type = device.get("device_type", "sleep_monitor") if device else "sleep_monitor"
-
-    data.payload["device_id"] = data.device_serial
-    server_ts = datetime.now(timezone.utc).isoformat()
-    data.payload["server_ts"] = server_ts
-
-    # 1. DYNAMIC COLLECTION & CACHE KEY DETERMINATION (v2.0.0 Dual-Topic)
-    topic = data.payload.get("topic")
-    nested_device_type = data.payload.get("device", {}).get("device_type") or data.payload.get("device_type")
-    
-    if topic == "analytics":
-        target_collection = "berry-analytics"
-        cache_event_type = "berry-analytics"
-    elif topic == "berry-vitals" or device_type == "BM" or nested_device_type == "BM" or data.collection == "berry-vitals":
-        target_collection = "berry-vitals"
-        cache_event_type = "berry-vitals"
-    else:
-        allowed_collections = ["vitals", "sleep", "alerts"]
-        target_collection = data.collection if data.collection in allowed_collections else "vitals"
-        cache_event_type = data.payload.get("event_type") or data.payload.get("schema") or target_collection
-
-    # 2. VALKEY CACHE WRITE FIRST (TTL 3600s)
-    if valkey_manager.client:
-        try:
-            cache_key = f"telemetry:{cache_event_type}:{data.device_serial}"
-            await valkey_manager.client.setex(cache_key, 3600, json.dumps(data.payload))
-        except Exception as e:
-            logger.warning(f"Failed to cache ingest payload to Valkey: {e}")
-
-    # 3. RESOLVE & PUBLISH FULL AGGREGATE ENVELOPE TO WEBSOCKET BUS
-    if patient_id:
-        resolved = await resolve_telemetry(patient_id)
-        await event_bus.publish(patient_id, wrap_telemetry_frame(patient_id, resolved))
-
-    # 4. PERSIST TO DEDICATED MONGO COLLECTION (WITH WAVEFORM STRIPPING)
-    if target_collection == "berry-vitals":
-        vitals_doc = data.payload.copy()
-        waveform_data = vitals_doc.pop("waveforms", None)
-        
-        tasks = [berry_db["berry-vitals"].insert_one(vitals_doc)]
-        
-        if waveform_data:
-            epoch_val = vitals_doc.get("timestamps", {}).get("epoch") or vitals_doc.get("epoch") or 0
-            waveform_doc = {
-                "device_id": data.device_serial,
-                "epoch": epoch_val,
-                "_ttl_at": datetime.now(timezone.utc),  # Native datetime for MongoDB TTL
-                "waveforms": waveform_data
-            }
-            tasks.append(berry_db["berry-waveforms"].insert_one(waveform_doc))
-            
-        asyncio.create_task(asyncio.gather(*tasks))
-        
-    elif target_collection == "berry-analytics":
-        asyncio.create_task(berry_db["berry-analytics"].insert_one(data.payload))
-    else:
-        asyncio.create_task(telemetry_db[target_collection].insert_one(data.payload))
-
-    # 5. ASYNC DEVICE LAST_SEEN TIMESTAMP UPDATE
-    if patient_id:
-        asyncio.create_task(db.devices.update_one(
-            {"device_serial": data.device_serial},
-            {"$set": {"last_seen": server_ts, "updated_at": server_ts}}
-        ))
-
-    return {"status": "broadcasted" if patient_id else "queued"}
+        {"$or": [{"device_serial": {"$in": aliases(monitor)}}, {"monitor_id": monitor}]}, {"_id": 0})
+    if not device or not assigned(payload, device):
+        raise HTTPException(409, "Telemetry does not match an active assignment")
+    domain = "berry" if device.get("device_type") == "BM" else "sleep"
+    if domain == "sleep" and not payload.get("patient_id"):
+        payload["patient_id"] = device["assigned_patient_id"]
+    kind = payload["event_type"]
+    allowed = ("berry-vitals", "analytics") if domain == "berry" else ("vitals", "sleep", "alerts")
+    if kind not in allowed:
+        raise HTTPException(400, "Unsupported telemetry topic")
+    target = berry_db if domain == "berry" else telemetry_db
+    if target is None:
+        raise HTTPException(503, "Telemetry database unavailable")
+    now = datetime.now(timezone.utc)
+    try:
+        if kind == "berry-vitals":
+            vitals, waveforms = bifurcate_berry_payload(payload, received_at=now)
+            await target["berry-vitals"].replace_one({"_id": vitals["_id"]}, {**vitals, "_pair_complete": False}, upsert=True)
+            await target["berry-waveforms"].replace_one({"_id": waveforms["_id"]}, waveforms, upsert=True)
+            await target["berry-vitals"].update_one({"_id": vitals["_id"]}, {"$set": {"_pair_complete": True}})
+        else:
+            collection = "berry-analytics" if kind == "analytics" else kind
+            document = {**payload, "_id": event_id(payload), "received_at": now}
+            await target[collection].replace_one({"_id": document["_id"]}, document, upsert=True)
+        if not await valkey_manager.publish_event(channel_for(domain), payload, domain):
+            raise HTTPException(503, "Persisted; stream unavailable. Retry with the same event_id")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Telemetry persistence pending: %s", type(exc).__name__)
+        raise HTTPException(503, "Telemetry persistence unavailable; retry the same event")
+    return {"status": "persisted", "event_id": payload["event_id"]}
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# WEBSOCKET STREAM HANDLERS (AUTHENTICATED - PATIENT ROOM BINDINGS)
-# ══════════════════════════════════════════════════════════════════════════════
 
 @router.websocket("/ws")
 async def websocket_endpoint(
@@ -161,6 +112,7 @@ async def websocket_endpoint(
 
     # ── Auth Phase ──
     auth_token = token
+    replay_after = {}
 
     if not auth_token:
         try:
@@ -168,6 +120,7 @@ async def websocket_endpoint(
             msg = json.loads(raw_msg)
             if msg.get("type") == "auth":
                 auth_token = msg.get("token")
+                replay_after = msg.get("after") if isinstance(msg.get("after"), dict) else {}
             else:
                 await websocket.send_json({"type": "auth_fail", "reason": "Expected auth frame"})
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Expected auth frame")
@@ -209,20 +162,25 @@ async def websocket_endpoint(
 
     # DEFENSIVE INITIAL SNAPSHOT (Never let snapshot failure drop the socket with 1006)
     try:
+        from backend.services.telemetry_service import replay_telemetry
+        frames, replay_truncated = await replay_telemetry(target_patient_id, replay_after)
+        for frame in frames:
+            await manager.send_to(websocket, frame)
         initial_snapshot = await resolve_telemetry(target_patient_id)
         if initial_snapshot:
-            await websocket.send_json(wrap_telemetry_frame(target_patient_id, initial_snapshot))
+            initial_snapshot["replay_truncated"] = replay_truncated
+            await manager.send_to(websocket, wrap_telemetry_frame(target_patient_id, initial_snapshot))
     except Exception as snap_err:
         logger.warning(f"Non-fatal initial snapshot failure for {target_patient_id}: {snap_err}")
 
+    manager.activate(websocket)
     try:
-
         while True:
             raw = await websocket.receive_text()
             try:
                 msg = json.loads(raw)
                 if msg.get("type") == "ping":
-                    await websocket.send_json({"type": "pong"})
+                    await manager.send_to(websocket, {"type": "pong"})
             except json.JSONDecodeError:
                 pass
 
@@ -401,7 +359,8 @@ async def get_patients(request: Request):
 @router.get("/dashboard-stream")
 async def get_dashboard_stream(
     request: Request,
-    patient_id: Optional[str] = Query(default=None)
+    patient_id: Optional[str] = Query(default=None),
+    after: Optional[str] = Query(default=None, max_length=8192)
 ):
     """
     Polling fallback: returns real telemetry from vitals_monitoring via resolve_telemetry().
@@ -412,7 +371,19 @@ async def get_dashboard_stream(
         if patient_id and current_user.role != UserRole.PATIENT
         else current_user.user_id
     )
-    return await resolve_telemetry(target_patient_id)
+    snapshot = await resolve_telemetry(target_patient_id)
+    if after:
+        try:
+            cursors = json.loads(after)
+            if not isinstance(cursors, dict):
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(400, "Invalid telemetry cursor")
+        from backend.services.telemetry_service import replay_telemetry
+        frames, truncated = await replay_telemetry(target_patient_id, cursors)
+        return {"snapshot": snapshot, "frames": frames, "replay_truncated": truncated,
+                "mode": "range_recovery_with_latest_snapshot"}
+    return snapshot
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -502,4 +473,3 @@ async def get_patient_vitals_history_endpoint(
             raise HTTPException(status_code=403, detail="Unauthorized access to patient history")
 
     return await get_vitals_history(patient_id=patient_id, window=window, device_type=device_type)
-

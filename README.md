@@ -81,6 +81,9 @@ VALKEY_PASSWORD=25fac5c6f53ce29324bf08855d335a61c204754436a4511843785987d6bc6279
 ```
 
 ## Running Tests
+For the streaming reliability rollout, configuration and isolated regression
+suite, see [streaming reliability](docs/STREAMING_RELIABILITY.md).
+
 To verify the backend API and WebSocket functionality:
 1. Ensure the backend server is running.
 2. Run the test script from the project root:

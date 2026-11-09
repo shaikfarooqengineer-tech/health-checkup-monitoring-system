@@ -1,103 +1,104 @@
-# ══════════════════════════════════════════════════════════════════════════════
-# FILE: backend/core/connection_manager.py
-# PURPOSE: WebSocket ConnectionManager and TelemetryEventBus patient room registry.
-# ══════════════════════════════════════════════════════════════════════════════
-
+"""Ordered, bounded per-viewer sends. Slow viewers reconnect and replay."""
 import asyncio
 import logging
-from typing import Dict, Set
 from collections import defaultdict
-from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
 
 
-class ConnectionManager:
-    """
-    O(1) Connection Manager utilizing targeted patient rooms.
-    Eliminates global connection scans and isolates data delivery.
-    """
-    def __init__(self):
-        # Maps patient_id -> set of active WebSockets
-        self.patient_connections: Dict[str, Set[WebSocket]] = defaultdict(set)
+class Viewer:
+    def __init__(self, websocket, on_closed):
+        self.websocket = websocket
+        self.queue = asyncio.Queue(maxsize=32)
+        self.send_lock = asyncio.Lock()
+        self.ready = asyncio.Event()
+        self.on_closed = on_closed
+        self.task = asyncio.create_task(self.run())
 
-    async def connect_patient(self, patient_id: str, websocket: WebSocket):
-        """
-        Directly registers and accepts a WebSocket connection for the specified Patient ID.
-        """
-        self.patient_connections[patient_id].add(websocket)
-        logger.info(
-            f"WebSocket connection established for Patient: {patient_id}. "
-            f"Active connections for this patient: {len(self.patient_connections[patient_id])}"
-        )
+    async def send(self, payload):
+        async with self.send_lock:
+            await asyncio.wait_for(self.websocket.send_json(payload), timeout=3)
 
-    def disconnect_patient(self, patient_id: str, websocket: WebSocket):
-        """
-        Safely removes a WebSocket connection matching the specified Patient ID.
-        Cleans up key allocations once all connections are closed.
-        """
-        if patient_id in self.patient_connections:
-            self.patient_connections[patient_id].discard(websocket)
-            if not self.patient_connections[patient_id]:
-                del self.patient_connections[patient_id]
-        logger.info(f"WebSocket connection closed for Patient: {patient_id}.")
-
-    async def broadcast_to_patient(self, patient_id: str, message: dict):
-        """
-        Directly broadcasts JSON telemetry payloads to all listeners for a given Patient ID.
-        Identifies and prunes stale/dead connections in real-time.
-        """
-        if patient_id not in self.patient_connections:
-            return
-
-        stale_connections: Set[WebSocket] = set()
-        tasks = []
-
-        # Iterate over a copied list to prevent set modification errors during runtime
-        active_viewers = list(self.patient_connections[patient_id])
-
-        for connection in active_viewers:
-            async def safe_send(conn: WebSocket = connection):
+    async def run(self):
+        try:
+            await self.ready.wait()
+            while True:
+                payload = await self.queue.get()
                 try:
-                    await conn.send_json(message)
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to stream JSON to WebSocket for Patient {patient_id}: {e}"
-                    )
-                    stale_connections.add(conn)
+                    await self.send(payload)
+                finally:
+                    self.queue.task_done()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self.close(1013)
+        finally:
+            self.on_closed()
 
-            tasks.append(safe_send())
-
-        if tasks:
-            # Gather tasks concurrently; do not let single client errors abort other broadcasts
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        # Dynamic pruning: Clean up stale connections discovered during the transmission loop
-        for dead_conn in stale_connections:
-            self.disconnect_patient(patient_id, dead_conn)
-
-
-# Global Connection Manager Instance
-manager = ConnectionManager()
+    async def close(self, code=1000):
+        try:
+            await asyncio.wait_for(self.websocket.close(code=code), 1)
+        except Exception:
+            pass
+        if self.task is not asyncio.current_task():
+            self.task.cancel()
 
 
-class EventBusBackend:
-    """Interface class designed for future horizontal clustering (Redis Pub/Sub, Kafka, etc.)"""
-    async def publish(self, patient_id: str, payload: dict):
-        raise NotImplementedError()
+class ConnectionManager:
+    def __init__(self):
+        self.patient_connections = defaultdict(set)
+        self.viewers = {}
+        self.slow_disconnects = 0
+
+    async def connect_patient(self, patient_id, websocket):
+        self.patient_connections[patient_id].add(websocket)
+        self.viewers[websocket] = Viewer(
+            websocket, lambda: self.disconnect_patient(patient_id, websocket))
+
+    def disconnect_patient(self, patient_id, websocket):
+        self.patient_connections[patient_id].discard(websocket)
+        if not self.patient_connections[patient_id]:
+            self.patient_connections.pop(patient_id, None)
+        viewer = self.viewers.pop(websocket, None)
+        if viewer and viewer.task is not asyncio.current_task():
+            viewer.task.cancel()
+
+    async def send_to(self, websocket, message):
+        viewer = self.viewers.get(websocket)
+        if viewer:
+            await viewer.send(message)
+
+    def activate(self, websocket):
+        viewer = self.viewers.get(websocket)
+        if viewer:
+            viewer.ready.set()
+
+    async def broadcast_to_patient(self, patient_id, message):
+        for ws in tuple(self.patient_connections.get(patient_id, ())):
+            viewer = self.viewers.get(ws)
+            if viewer is None:
+                continue
+            try:
+                viewer.queue.put_nowait(message)
+            except asyncio.QueueFull:
+                # Never silently overwrite a sample range. The viewer can use
+                # its last acknowledged per-device cursor on reconnection.
+                self.slow_disconnects += 1
+                self.disconnect_patient(patient_id, ws)
+                await viewer.close(1013)
+
+    async def close(self):
+        await asyncio.gather(*(v.close(1001) for v in list(self.viewers.values())),
+                             return_exceptions=True)
 
 
-class TelemetryEventBus(EventBusBackend):
-    """
-    Core event distribution layer managing patient streams in-memory with ultra-low latency.
-    """
-    def __init__(self, connection_manager: ConnectionManager):
+class TelemetryEventBus:
+    def __init__(self, connection_manager):
         self.cm = connection_manager
 
-    async def publish(self, patient_id: str, payload: dict):
-        # DIRECT EVENT -> WS PUSH: Broadcast immediately
+    async def publish(self, patient_id, payload):
         await self.cm.broadcast_to_patient(patient_id, payload)
 
 
-# Global event bus singleton mapped to our socket rooms
+manager = ConnectionManager()
 event_bus = TelemetryEventBus(manager)

@@ -14,7 +14,7 @@
 //   - Resilient, cross-env environment variable resolver
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { useEffect, useLayoutEffect, useState, useMemo, useCallback, useRef } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { WifiOff, RefreshCw, Radio } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { useConnectionManager } from "@/features/patientMonitor/hooks/useConnectionManager";
 import { useTelemetryProcessor } from "@/features/patientMonitor/hooks/useTelemetryProcessor";
 import { getAlertLevel } from "@/features/patientMonitor/utils/docHelpers";
+import { sourceIsFresh } from "@/features/patientMonitor/utils/streamOrdering";
 
 import PageHeader      from "@/features/patientMonitor/components/PageHeader";
 import ConnectionBadge from "@/features/patientMonitor/components/ConnectionBadge";
@@ -136,7 +137,6 @@ export default function PatientMonitor() {
   }, [isPatient, user?.user_id, urlPatientId]);
 
   // 3. Custom Transport & Telemetry Hooks (ALWAYS CALLED UNCONDITIONALLY)
-  const { connState, doc: rawIncomingDoc, manualRetry, onDocReceived } = useConnectionManager(targetPatientId);
   const {
     liveDoc,
     connectionDoc,
@@ -148,7 +148,8 @@ export default function PatientMonitor() {
     lastUpdate,
     processDoc,
     initializeHistory,
-  } = useTelemetryProcessor();
+  } = useTelemetryProcessor(targetPatientId);
+  const { connState, manualRetry, receiveSnapshot } = useConnectionManager(targetPatientId, processDoc);
 
   // 4. UI State Hooks (ALWAYS CALLED UNCONDITIONALLY)
   const [activeTab, setActiveTab] = useState(() => "BM");
@@ -156,16 +157,6 @@ export default function PatientMonitor() {
   const [timeWindow, setTimeWindow] = useState("1h");
 
   // 5. Effects & Callback Hooks (ALWAYS CALLED UNCONDITIONALLY)
-  useEffect(() => {
-    if (rawIncomingDoc) processDoc(rawIncomingDoc);
-  }, [rawIncomingDoc, processDoc]);
-
-  // Wire: connection manager → telemetry processor (Instantaneous callback ref loop)
-  useLayoutEffect(() => {
-    if (onDocReceived) {
-      onDocReceived.current = processDoc;
-    }
-  }, [processDoc, onDocReceived]);
 
   useEffect(() => {
     let active = true;
@@ -200,7 +191,7 @@ export default function PatientMonitor() {
         );
         if (!res.ok || !active) return;
         const data = await res.json();
-        if (data && data.source !== "empty") processDoc(data);
+        if (data) receiveSnapshot(data);
       } catch (err) {
         if (active) console.warn("Initial telemetry hydration unavailable:", err);
       }
@@ -212,7 +203,9 @@ export default function PatientMonitor() {
       active = false;
       clearInterval(retryTimer);
     };
-  }, [targetPatientId, liveDoc, processDoc]);
+  }, [targetPatientId, liveDoc, receiveSnapshot]);
+
+  useEffect(() => { initialTabSetRef.current = false; }, [targetPatientId]);
 
   // 6. Device Capability Derivations (useMemo)
   const assignedDevices = useMemo(() => liveDoc?.devices || {}, [liveDoc?.devices]);
@@ -259,14 +252,16 @@ export default function PatientMonitor() {
 
   // 9. Online Status Determination (useMemo)
   const isDeviceOnline = useMemo(() => {
+    const connected = ["connected", "polling"].includes(connState.mode);
+    if (!connected) return false;
     if (isDual) {
       return activeTab === "BM"
-        ? Boolean(assignedDevices.BM?.is_online)
-        : Boolean(assignedDevices.sleep_monitor?.is_online);
+        ? sourceIsFresh(assignedDevices.BM)
+        : sourceIsFresh(assignedDevices.sleep_monitor);
     }
-    if (hasBM) return Boolean(assignedDevices.BM?.is_online);
-    return Boolean(liveDoc?.is_online ?? true);
-  }, [isDual, activeTab, assignedDevices, hasBM, liveDoc]);
+    if (hasBM) return sourceIsFresh(assignedDevices.BM);
+    return sourceIsFresh(liveDoc);
+  }, [isDual, activeTab, assignedDevices, hasBM, liveDoc, connState.mode]);
 
   // Connection-level online flag
   const isOnline = useMemo(() => {
