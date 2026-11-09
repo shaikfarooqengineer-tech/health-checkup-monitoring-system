@@ -88,7 +88,7 @@ describe("Phase 4 Multi-Device Integration Test Suite", () => {
     const prevEpochs = { flat: 50, sleep_monitor: -1, BM: -1 };
     const { advancing, nextEpochs } = isFrameAdvancing(prevEpochs, result.data);
     expect(advancing).toBe(true);
-    expect(nextEpochs.flat).toBe(100);
+    expect(nextEpochs.flat.epoch).toBe(100);
   });
 
   // Test 2: Dual-device frame: top-level flat fields + devices: { sleep_monitor, BM }
@@ -117,6 +117,8 @@ describe("Phase 4 Multi-Device Integration Test Suite", () => {
           dia: 81,
           spo2: 99,
           temp: 37.1,
+          waveforms: { ecg: { samples: [1.2, 1.3, 1.4], sequence_start: 0 },
+                       spo2: { samples: [98.1, 98.2], sequence_start: 0 } },
           ecg_wave_batch: [1.2, 1.3, 1.4],
           spo2_wave_batch: [98.1, 98.2]
         }
@@ -154,8 +156,8 @@ describe("Phase 4 Multi-Device Integration Test Suite", () => {
     const resA = isFrameAdvancing(latestEpochs, frameA);
     expect(resA.advancing).toBe(true);
     latestEpochs = resA.nextEpochs;
-    expect(latestEpochs.sleep_monitor).toBe(1000);
-    expect(latestEpochs.BM).toBe(1000);
+    expect(latestEpochs.sleep_monitor.epoch).toBe(1000);
+    expect(latestEpochs.BM.epoch).toBe(1000);
 
     const frameB = {
       devices: {
@@ -168,8 +170,8 @@ describe("Phase 4 Multi-Device Integration Test Suite", () => {
     const resB = isFrameAdvancing(latestEpochs, frameB);
     expect(resB.advancing).toBe(true); // Should NOT be discarded!
     latestEpochs = resB.nextEpochs;
-    expect(latestEpochs.sleep_monitor).toBe(1000);
-    expect(latestEpochs.BM).toBe(1050);
+    expect(latestEpochs.sleep_monitor.epoch).toBe(1000);
+    expect(latestEpochs.BM.epoch).toBe(1050);
   });
 
   // Test 4: BM-only patient (no sleep_monitor device assigned at all)

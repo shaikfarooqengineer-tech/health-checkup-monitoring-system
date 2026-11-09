@@ -11,7 +11,9 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
   // Derive state with props and nested v2.0.0 payload fallbacks
   const isOnline = isOnlineProp ?? (liveDoc?.devices?.BM?.is_online ?? false);
   const ecgData = liveDoc?.devices?.BM?.waveforms?.ecg;
-  const isLeadOff = ecgData?.lead_off ?? liveDoc?.devices?.BM?.lead_off ?? false;
+  const leadOff = ecgData?.lead_off ?? liveDoc?.devices?.BM?.lead_off;
+  const isLeadOff = leadOff === true;
+  const sampleRate = ecgData?.sample_rate_hz;
 
   // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
@@ -39,12 +41,12 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
 
   // 2. UX RULE: Tab-Gated Rendering (Pause/Resume to save CPU/GPU)
   useEffect(() => {
-    if (activeTab === "BM") {
+    if (activeTab === "BM" && isOnline) {
       rendererRef.current?.start();
     } else {
       rendererRef.current?.stop(); // Halt loop when viewing Sleep Monitor tab
     }
-  }, [activeTab]);
+  }, [activeTab, isOnline]);
 
   // 3. Data Ingestion & Lead-Off Handling
   useEffect(() => {
@@ -56,7 +58,14 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
     if (isLeadOff) {
       rendererRef.current.renderLeadOffFrame();
     } else {
-      rendererRef.current.ingestBatch(samples, ecgData?.gaps || []);
+      rendererRef.current.ingestBatch(samples, ecgData?.gaps || [], {
+        sequenceStart: ecgData?.sequence_start,
+        sessionId: liveDoc?.devices?.BM?.metadata?.session_id,
+        streamEpoch: liveDoc?.devices?.BM?.metadata?.stream_epoch,
+        monitorId: liveDoc?.devices?.BM?.device_id,
+        sampleRate: ecgData?.sample_rate_hz,
+        sourceAgeMs: ecgData?.timing?.source_age_ms,
+      });
     }
   }, [liveDoc, waveHistory, activeTab, ecgData, isLeadOff]);
 
@@ -73,9 +82,9 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
           Live ECG Waveform [BM]
         </CardTitle>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono text-slate-500">25 mm/s · 250 Hz</span>
+          <span className="text-[10px] font-mono text-slate-500">25 mm/s · {sampleRate || "—"} Hz</span>
           <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${isOnline ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" : "bg-rose-500/10 text-rose-400 border-rose-500/20"}`}>
-            {isOnline ? "Real-time" : "Offline"}
+            {isOnline ? (isLeadOff ? "Lead off" : leadOff == null ? "Receiving · status unknown" : "Real-time") : "Offline"}
           </span>
         </div>
       </CardHeader>

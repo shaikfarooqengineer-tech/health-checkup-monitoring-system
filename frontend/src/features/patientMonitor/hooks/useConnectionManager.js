@@ -17,6 +17,7 @@ import { useEffect, useReducer, useState, useRef, useCallback } from "react";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import { parsePacket } from "../validation/telemetrySchema";
+import { acceptFrame, sourceIsFresh } from "../utils/streamOrdering";
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
@@ -59,7 +60,7 @@ function connReducer(state, action) {
     case "DISCONNECT":       return { ...state, mode: CONN_STATES.OFFLINE, message: action.message || "Disconnected" };
     case "RETRY":            return { ...state, mode: CONN_STATES.RECONNECTING, retryCount: state.retryCount + 1, message: action.message || "Reconnecting…" };
     case "POLL_START":       return { ...state, mode: CONN_STATES.POLLING, message: "Live (Polling)" };
-    case "STALE_DETECTED":   return state.mode === CONN_STATES.CONNECTED ? { ...state, mode: CONN_STATES.STALE, message: action.message || "Data Stale" } : state;
+    case "STALE_DETECTED":   return [CONN_STATES.CONNECTED, CONN_STATES.POLLING].includes(state.mode) ? { ...state, mode: CONN_STATES.STALE, message: action.message || "Data Stale" } : state;
     case "FRESH_RECEIVED":   return state.mode === CONN_STATES.STALE ? { ...state, mode: CONN_STATES.CONNECTED, message: "Live" } : state;
     case "MANUAL_RETRY":     return { ...state, mode: CONN_STATES.CONNECTING, retryCount: 0, message: "Connecting…" };
     case "UNMOUNT":          return { ...state, mode: CONN_STATES.IDLE };
@@ -73,49 +74,8 @@ const initialConnState = {
   retryCount: 0,
 };
 
-export function isFrameAdvancing(prevEpochs, frame) {
-  const nextEpochs = { ...prevEpochs };
-  let advancing = false;
-
-  if (!frame.devices) {
-    // Legacy shape: check flat epoch
-    if (frame.epoch != null) {
-      if (frame.epoch >= (prevEpochs.flat ?? -1)) {
-        nextEpochs.flat = frame.epoch;
-        advancing = true;
-      }
-    } else {
-      advancing = true;
-    }
-  } else {
-    // New shape: check sleep_monitor and BM epochs
-    const sm = frame.devices.sleep_monitor;
-    const bm = frame.devices.BM;
-
-    let smAdvancing = false;
-    let bmAdvancing = false;
-
-    if (sm && sm.epoch != null) {
-      if (sm.epoch >= (prevEpochs.sleep_monitor ?? -1)) {
-        nextEpochs.sleep_monitor = sm.epoch;
-        smAdvancing = true;
-      }
-    }
-    if (bm && bm.epoch != null) {
-      if (bm.epoch >= (prevEpochs.BM ?? -1)) {
-        nextEpochs.BM = bm.epoch;
-        bmAdvancing = true;
-      }
-    }
-
-    if (smAdvancing || bmAdvancing) {
-      advancing = true;
-    } else if ((!sm || sm.epoch == null) && (!bm || bm.epoch == null)) {
-      advancing = true;
-    }
-  }
-
-  return { advancing, nextEpochs };
+export function isFrameAdvancing(previous, frame) {
+  return acceptFrame(previous, frame);
 }
 
 // ─── Structured Logger ──────────────────────────────────────────────────────
@@ -146,7 +106,7 @@ function createToastDebouncer() {
 
 // ─── Hook ───────────────────────────────────────────────────────────────────
 
-export function useConnectionManager(patientId) {
+export function useConnectionManager(patientId, onFrame) {
   const { token } = useAuth();
 
   const [connState, dispatch] = useReducer(connReducer, initialConnState);
@@ -155,6 +115,8 @@ export function useConnectionManager(patientId) {
   // Refs for non-rendering state
   const wsRef              = useRef(null);
   const pollIntervalRef    = useRef(null);
+  const recoveryIntervalRef = useRef(null);
+  const pollInFlight = useRef(false);
   const reconnectTimeout   = useRef(null);
   const connectTimeoutRef  = useRef(null);
   const authTimeoutRef     = useRef(null);
@@ -167,11 +129,15 @@ export function useConnectionManager(patientId) {
   const lastTelemetryAt    = useRef(null);
   const lastPongAt         = useRef(Date.now());
   const docRef             = useRef(null);
+  const patientRef         = useRef(patientId);
+  patientRef.current = patientId;
   const tokenRef           = useRef(token);
   const toastOnce          = useRef(createToastDebouncer()).current;
 
-  // Callback ref for validated doc — set by parent
-  const onDocReceived      = useRef(null);
+  // Exactly one synchronous consumer per accepted event. React may batch UI
+  // renders during replay, but each sample range still reaches the processor.
+  const frameConsumer = useRef(onFrame);
+  frameConsumer.current = onFrame;
 
   // Refs to break circular dependency between connectWebSocket and handleWsFailure
   const connectWebSocketRef = useRef(null);
@@ -210,6 +176,7 @@ export function useConnectionManager(patientId) {
     clearTimeout(authTimeoutRef.current);
     clearTimeout(pongTimeoutRef.current);
     clearInterval(pollIntervalRef.current);
+    clearInterval(recoveryIntervalRef.current);
     clearInterval(pingIntervalRef.current);
     clearInterval(staleWatchdogRef.current);
   }, []);
@@ -217,18 +184,20 @@ export function useConnectionManager(patientId) {
   // ─── Process validated packet ───────────────────────────────────────────
 
   const processPacket = useCallback((rawData) => {
+    if (rawData?.patient_id && patientRef.current && rawData.patient_id !== patientRef.current) return;
+    if (rawData?.replay_truncated) {
+      log.warn("replay_truncated");
+      toastOnce("replay_truncated", () => toast.info(
+        "Some waveform history is outside the recovery window. A gap remains.", { duration: 8000 }));
+    }
     // Status frames (source=empty) bypass schema validation — no epoch, no event_id
     if (rawData && rawData.source === "empty") {
       if (!isMounted.current) return;
       docRef.current = rawData;
       setDoc(rawData);
-      lastTelemetryAt.current = Date.now();
-      
-      // Critical Phase 3 fix: Trigger parent callback ref so standard fallback data streams pass through
-      if (onDocReceived.current) onDocReceived.current(rawData);
-      
-      dispatch({ type: "FRESH_RECEIVED" });
-      dispatch({ type: "MESSAGE_RECEIVED" });
+      frameConsumer.current?.(rawData);
+
+      dispatch({ type: "STALE_DETECTED", message: rawData.reason || "Source unavailable" });
       return;
     }
 
@@ -238,36 +207,44 @@ export function useConnectionManager(patientId) {
       return;
     }
 
-    const doc = result.data;
+    let doc = result.data;
 
     // FIX 6 — Packet ordering: discard stale/duplicate epochs per device-type
-    const { advancing, nextEpochs } = isFrameAdvancing(latestEpochsRef.current, doc);
+    const { advancing, nextEpochs, frame } = isFrameAdvancing(latestEpochsRef.current, doc);
     if (!advancing) {
       log.warn("packet_discarded_stale", { doc, latestEpochs: latestEpochsRef.current });
       return;
     }
     latestEpochsRef.current = nextEpochs;
+    doc = frame;
+    const fresh = Object.values(doc.devices || { flat: doc }).some(d => sourceIsFresh(d));
+    if (doc.devices) {
+      const devices = { ...(docRef.current?.devices || {}), ...doc.devices };
+      const primary = devices.sleep_monitor || devices.BM || {};
+      doc = { ...doc, ...primary, devices, patient_id: doc.patient_id, type: doc.type };
+    }
 
     if (!isMounted.current) return;
 
     docRef.current = doc;
     setDoc(doc);
-    lastTelemetryAt.current = Date.now();
-
-    // Critical Phase 3 fix: Notify parent on successful live stream frames
-    if (onDocReceived.current) onDocReceived.current(doc);
+    frameConsumer.current?.(doc);
+    if (fresh) lastTelemetryAt.current = Date.now();
 
     // Clear stale status state variables
-    dispatch({ type: "FRESH_RECEIVED" });
-    dispatch({ type: "MESSAGE_RECEIVED" });
-  }, [log]);
+    if (fresh) {
+      if (pollIntervalRef.current) dispatch({ type: "POLL_START" });
+      else dispatch({ type: "FRESH_RECEIVED" });
+      dispatch({ type: "MESSAGE_RECEIVED" });
+    }
+  }, [log, toastOnce]);
 
   // ─── HTTP Polling (FIX 2: uses tokenRef from useAuth) ──────────────────
 
   const fetchPoll = useCallback(async () => {
-    console.log("[DEBUG] fetchPoll called");
-    console.log("[DIAGNOSTIC] fetchPoll sending token value:", tokenRef.current);
-    console.log("[DIAGNOSTIC] localStorage token value:", localStorage.getItem('session_token'));
+
+
+
 
     if (!isMounted.current) return;
     const currentToken = resolveToken();
@@ -281,11 +258,17 @@ export function useConnectionManager(patientId) {
       return;
     }
 
+    if (pollInFlight.current) return;
+    pollInFlight.current = true;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 8000);
     try {
-      const url = `${BACKEND_HTTP}/api/dashboard-stream${patientId ? `?patient_id=${encodeURIComponent(patientId)}` : ""}`;
+      let url = `${BACKEND_HTTP}/api/dashboard-stream${patientId ? `?patient_id=${encodeURIComponent(patientId)}` : ""}`;
+      url += `${url.includes("?") ? "&" : "?"}after=${encodeURIComponent(JSON.stringify(latestEpochsRef.current))}`;
       log.info("poll_start", { url });
 
       const res = await fetch(url, {
+        signal: controller.signal,
         headers: {
           "Authorization": `Bearer ${currentToken}`,
           "Content-Type":  "application/json",
@@ -300,12 +283,16 @@ export function useConnectionManager(patientId) {
 
       const data = await res.json();
       log.info("poll_success");
-      processPacket(data);
+      for (const frame of data.frames || []) processPacket(frame);
+      processPacket(data.snapshot ? { ...data.snapshot, replay_truncated: data.replay_truncated } : data);
     } catch (err) {
       log.error("poll_error", { message: err.message });
       if (isMounted.current) {
         dispatch({ type: "DISCONNECT", message: `Poll error: ${err.message}` });
       }
+    } finally {
+      clearTimeout(deadline);
+      pollInFlight.current = false;
     }
   }, [log, processPacket, patientId, resolveToken]);
 
@@ -322,6 +309,12 @@ export function useConnectionManager(patientId) {
     fetchPoll();
     clearInterval(pollIntervalRef.current);
     pollIntervalRef.current = setInterval(fetchPoll, POLL_INTERVAL_MS);
+    clearInterval(recoveryIntervalRef.current);
+    recoveryIntervalRef.current = setInterval(() => {
+      if (document.visibilityState === "hidden" || wsRef.current?.readyState === WebSocket.OPEN) return;
+      retryCountRef.current = 0;
+      connectWebSocketRef.current?.();
+    }, 30000);
   }, [fetchPoll, log, toastOnce]);
 
   // ─── WS Heartbeat (FIX 4) ──────────────────────────────────────────────
@@ -407,7 +400,7 @@ export function useConnectionManager(patientId) {
         // Corrected contextual logging for WebSocket authentication
         console.log("[DEBUG] WebSocket Connection: Missing auth token");
         console.log("[DIAGNOSTIC] authContext token value:", tokenRef.current);
-        console.log("[DIAGNOSTIC] localStorage token value:", localStorage.getItem('session_token'));
+
         log.error("ws_auth_failed", { reason: "No token available" });
         ws.close(4001, "No auth token");
         dispatch({ type: "AUTH_FAIL", message: "No authentication token" });
@@ -418,7 +411,7 @@ export function useConnectionManager(patientId) {
       console.log("[DEBUG] WebSocket token resolved successfully, sending auth frame");
 
       log.info("ws_auth_sent");
-      ws.send(JSON.stringify({ type: "auth", token: currentToken }));
+      ws.send(JSON.stringify({ type: "auth", token: currentToken, after: latestEpochsRef.current }));
       dispatch({ type: "AUTH_SENT" });
 
       // Auth timeout — must receive auth_ok frame within 5 seconds
@@ -442,6 +435,9 @@ export function useConnectionManager(patientId) {
           clearTimeout(authTimeoutRef.current);
           log.info("ws_auth_ok");
           retryCountRef.current = 0;
+          clearInterval(pollIntervalRef.current);
+          pollIntervalRef.current = null;
+          clearInterval(recoveryIntervalRef.current);
           dispatch({ type: "AUTH_OK" });
           toastOnce("ws_connected", () =>
             toast.success("Monitor connected (WebSocket)", { duration: 3000 })
@@ -585,6 +581,14 @@ export function useConnectionManager(patientId) {
     return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, [fetchPoll]);
 
+  useEffect(() => {
+    latestEpochsRef.current = {};
+    docRef.current = null;
+    lastTelemetryAt.current = null;
+    retryCountRef.current = 0;
+    setDoc(null);
+  }, [patientId]);
+
   // ─── Mount / Unmount ────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -606,6 +610,6 @@ export function useConnectionManager(patientId) {
     doc,
     dispatch,
     manualRetry,
-    onDocReceived,
+    receiveSnapshot: processPacket,
   };
 }

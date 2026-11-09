@@ -224,6 +224,8 @@ class DeviceType(str, Enum):
 
 class DeviceCreate(BaseModel):
     device_serial: str
+    monitor_id: Optional[str] = None
+    gateway_id: Optional[str] = None
     device_type: str = Field(
         default="sleep_monitor",
         description="Device type identifier ('sleep_monitor' or 'BM')"
@@ -245,10 +247,15 @@ class DeviceAssign(BaseModel):
 
 class DeviceAssignToPatient(BaseModel):
     patient_id: str
+    telemetry_session_id: Optional[str] = None
 
 
 class Device(BaseModel):
     model_config = ConfigDict(extra="ignore")
+    monitor_id: Optional[str] = None
+    gateway_id: Optional[str] = None
+    telemetry_session_id: Optional[str] = None
+    assigned_at: Optional[str] = None
     device_id: str
     device_serial: str
     device_type: str
