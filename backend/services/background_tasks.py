@@ -20,43 +20,68 @@ logger = logging.getLogger(__name__)
 
 
 # OPTIMIZATION: Processes all device synchronizations concurrently using a Semaphore limits
-async def sync_single_device(device, semaphore):
-    """last_seen is the last source observation, never a polling/flush heartbeat."""
-    from backend.services.stream_contract import aliases, serial, acquisition, epoch, assigned
+async def sync_single_device(device: dict, semaphore: asyncio.Semaphore):
+    """Syncs a single device's last_seen timestamp concurrently using device-type collection routing."""
     device_serial = device["device_serial"]
-    monitor = serial(device.get("monitor_id") or device_serial)
+    device_type = device.get("device_type", "sleep_monitor")
+
     async with semaphore:
         try:
-            berry = device.get("device_type") == "BM"
-            target = berry_db if berry else telemetry_db
-            if target is None:
-                return
-            collection = "berry-vitals" if berry else "vitals"
-            query = {"device_id": {"$in": aliases(monitor)}}
-            patient = device.get("assigned_patient_id")
-            if patient and berry:
-                query = {"$and": [query, {"$or": [
-                    {"patient_id": patient}, {"patient.patient_id": patient}]}]}
-            if berry:
-                query = {"$and": [query, {"_pair_complete": {"$ne": False}}]}
-            latest = await target[collection].find_one(
-                query, sort=[("timestamps.epoch", -1), ("epoch", -1), ("ts", -1), ("timestamp", -1)],
-                projection={"_id": 0})
-            if not latest or not assigned(latest, device):
-                return
-            observed = acquisition(latest)
-            stamp = observed["last_source_sample_at"] or (epoch(latest) if not berry else 0)
-            values = {"source_available": observed["source_available"],
-                      "acquisition_fresh": observed["acquisition_fresh"]}
-            if stamp:
-                values["last_seen"] = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
-            values["last_event_at"] = epoch(latest)
-            await db.devices.update_one(
-                {"device_serial": device_serial, "assigned_patient_id": patient},
-                {"$set": values})
-        except Exception as exc:
-            logger.warning("Device observation sync unavailable: %s", type(exc).__name__)
+            # 1. TARGET CORRECT COLLECTION & PROJECTION
+            if device_type == "BM":
+                latest_doc = await berry_db["berry-vitals"].find_one(
+                    {"device_id": device_serial},
+                    sort=[("timestamps.epoch", -1)],
+                    # Project the nested timestamps object for v2.0.0 schema
+                    projection={"_id": 0, "timestamps": 1, "device": 1} 
+                )
+            else:
+                latest_doc = await telemetry_db.vitals.find_one(
+                    {"device_id": device_serial},
+                    sort=[("ts", -1)],
+                    projection={"_id": 0, "iso_timestamp": 1, "epoch": 1, "ts": 1}
+                )
 
+            if not latest_doc:
+                return
+
+            # 2. PARSE TIMESTAMPS DEFENSIVELY
+            iso_val = None
+            epoch_val = 0
+
+            if device_type == "BM":
+                # v2.0.0 Nested Timestamp Extraction
+                timestamps_obj = latest_doc.get("timestamps", {})
+                iso_val = timestamps_obj.get("iso_timestamp")
+                epoch_val = timestamps_obj.get("epoch") or timestamps_obj.get("ts")
+            else:
+                # Legacy Flat Timestamp Extraction
+                iso_val = latest_doc.get("iso_timestamp")
+                epoch_val = latest_doc.get("epoch") or latest_doc.get("ts")
+
+            # 3. NORMALIZE EPOCH (Handle $numberLong and ms-to-s conversion)
+            if not iso_val and epoch_val:
+                if isinstance(epoch_val, dict) and "$numberLong" in epoch_val:
+                    epoch_val = int(epoch_val["$numberLong"])
+                elif isinstance(epoch_val, (int, float)):
+                    epoch_val = int(epoch_val)
+                else:
+                    epoch_val = 0
+
+                if epoch_val > 1e11:  # Convert milliseconds to seconds
+                    epoch_val = int(epoch_val / 1000)
+
+                if epoch_val > 0:
+                    iso_val = datetime.fromtimestamp(epoch_val, tz=timezone.utc).isoformat()
+
+            # 4. UPDATE LAST_SEEN
+            if iso_val:
+                await db.devices.update_one(
+                    {"device_serial": device_serial},
+                    {"$set": {"last_seen": iso_val, "updated_at": datetime.now(timezone.utc).isoformat()}}
+                )
+        except Exception as e:
+            logger.error(f"Failed to sync last_seen for {device_serial}: {e}")
 
 
 async def sync_last_seen():
@@ -73,8 +98,7 @@ async def sync_last_seen():
 
             assigned = await db.devices.find(
                 {"assigned_patient_id": {"$ne": None}},
-                {"device_serial": 1, "device_type": 1, "monitor_id": 1, "assigned_patient_id": 1,
-                 "telemetry_session_id": 1, "assigned_at": 1, "_id": 0}
+                {"device_serial": 1, "_id": 0}
             ).to_list(1000)
 
             if not assigned:
@@ -87,152 +111,167 @@ async def sync_last_seen():
             logger.warning(f"sync_last_seen scheduler error: {e}")
 
 
-"""Replayable domain streams, immutable events and assignment-validated routing."""
-import asyncio
-import json
-import logging
-import os
-import socket
-import time
-from collections import OrderedDict
-
-from backend.db.mongo import db
-from backend.db.valkey_client import valkey_manager, stream_for
-from backend.core.connection_manager import event_bus
-from backend.services.stream_contract import normalize, identity, aliases, assigned, fresh, epoch, newer, same_stream
-from backend.services.telemetry_service import (
-    berry_cache_key, project_berry, _resolve_sleep_monitor_device, wrap_telemetry_frame)
-
-logger = logging.getLogger(__name__)
-metrics = {domain: {"accepted": 0, "duplicates": 0, "unassigned": 0, "stale": 0,
-                    "invalid": 0, "retries": 0, "retention_gaps": 0,
-                    "last_received_at": None, "cursor": None} for domain in ("berry", "sleep")}
-_locks = {domain: asyncio.Lock() for domain in metrics}
-_delivered = {domain: OrderedDict() for domain in metrics}
-_last_events = {domain: OrderedDict() for domain in metrics}
-
-
-async def ingest_event(domain, raw, topic=""):
-    payload = normalize(raw, topic)
-    monitor, patient, _, _ = identity(payload)
-    kind = payload["event_type"]
-    allowed = ("berry-vitals", "analytics") if domain == "berry" else ("vitals", "sleep", "alerts", "heartbeat", "status")
-    if kind not in allowed:
-        metrics[domain]["invalid"] += 1
-        return False
-    if not fresh(payload):
-        metrics[domain]["stale"] += 1
-        return False  # durable history remains in Mongo; don't replay it as live
-    async with _locks[domain]:
-        if db is None:
-            raise RuntimeError("Assignment database unavailable")
-        device = await db.devices.find_one(
-            {"$or": [{"device_serial": {"$in": aliases(monitor)}}, {"monitor_id": monitor}]},
-            {"_id": 0})
-        if not device or not assigned(payload, device):
-            metrics[domain]["unassigned"] += 1
-            return False
-        patient = device["assigned_patient_id"]
-        if domain == "sleep" and not payload.get("patient_id"):
-            payload = {**payload, "patient_id": patient}
-        slot = "berry-analytics" if kind == "analytics" else kind
-        key = berry_cache_key(slot, monitor, patient)
-        previous = _last_events[domain].get(key)
-        if previous and not newer(payload, previous):
-            metrics[domain]['duplicates'] += 1
-            return False
-        cached = await valkey_manager.cache_payload(domain, key, payload)
-        if not cached:
-            current_raw = await valkey_manager.for_domain(domain).get(key)
-            current = json.loads(current_raw) if current_raw else None
-            if current and current.get('event_id') != payload.get('event_id'):
-                # Another replica may be ahead in the same waveform stream.
-                # Its cache must not erase this replica's incremental ranges;
-                # obsolete assignments/epochs and scalar/analytic regressions
-                # must still be rejected, including immediately after restart.
-                if kind != 'berry-vitals' or not same_stream(payload, current):
-                    metrics[domain]['duplicates'] += 1
-                    return False
-                if payload.get('event_sequence') == current.get('event_sequence'):
-                    metrics[domain]['invalid'] += 1
-                    return False
-        delivery_id = (patient, payload['event_id'])
-        if delivery_id in _delivered[domain]:
-            metrics[domain]["duplicates"] += 1
-            return False
-        client = valkey_manager.for_domain(domain)
-        if domain == "berry":
-            other_slot = "berry-vitals" if kind == "analytics" else "berry-analytics"
-            value = await client.get(berry_cache_key(other_slot, monitor, patient))
-            other = json.loads(value) if value else None
-            vitals, analytics = (other, payload) if kind == "analytics" else (payload, other)
-            if not vitals or not assigned(vitals, device):
-                return False
-            resolved = project_berry(vitals, analytics)
-        else:
-            resolved = await _resolve_sleep_monitor_device(device, overrides={kind: payload})
-        # A per-device partial frame prevents unrelated stale data from being
-        # recopied into another device's incremental stream.
-        dtype = "BM" if domain == "berry" else "sleep_monitor"
-        frame = {**resolved, "devices": {dtype: resolved}, "no_device": False}
-        await event_bus.publish(patient, wrap_telemetry_frame(patient, frame))
-        _delivered[domain][delivery_id] = True
-        _last_events[domain][key] = payload
-        while len(_last_events[domain]) > 4096:
-            _last_events[domain].popitem(last=False)
-        while len(_delivered[domain]) > 10000:
-            _delivered[domain].popitem(last=False)
-        metrics[domain]["accepted"] += 1
-        metrics[domain]["last_received_at"] = time.time()
-        return True
-
-
-async def consume_stream(domain):
-    client = valkey_manager.for_domain(domain)
-    stream = stream_for(domain)
-    consumer = os.getenv("TELEMETRY_CONSUMER_ID", socket.gethostname())
-    cursor_key = f"{stream}:cursor:{consumer}"
-    cursor = None
-    while True:
-        try:
-            if cursor is None:
-                cursor = await client.get(cursor_key) or "0-0"
-                info = await client.xinfo_stream(stream) if await client.exists(stream) else {}
-                first = (info.get("first-entry") or [None])[0]
-                if first and cursor != "0-0" and tuple(map(int, cursor.split("-"))) < tuple(map(int, first.split("-"))):
-                    metrics[domain]["retention_gaps"] += 1
-                    logger.warning("%s stream retention gap after cursor %s", domain, cursor)
-            rows = await client.xread({stream: cursor}, count=128, block=1000)
-            for _, records in rows:
-                for record_id, fields in records:
-                    try:
-                        event = json.loads(fields.get("data") or fields.get("payload") or "{}")
-                        if not isinstance(event, dict):
-                            raise ValueError("Stream envelope must be an object")
-                        raw = event.get("payload", event)
-                        if isinstance(raw, str):
-                            raw = json.loads(raw)
-                        await ingest_event(domain, raw, event.get("topic", ""))
-                    except (ValueError, TypeError, KeyError) as exc:
-                        metrics[domain]["invalid"] += 1
-                        logger.warning("Invalid %s event %s: %s", domain, record_id, type(exc).__name__)
-                    # ACK only after delivery/explicit rejection. Operational
-                    # errors leave cursor unchanged for retry after reconnect.
-                    await client.set(cursor_key, record_id)
-                    cursor = record_id
-                    metrics[domain]["cursor"] = cursor
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            metrics[domain]["retries"] += 1
-            logger.warning("%s stream unavailable: %s", domain, type(exc).__name__)
-            await asyncio.sleep(1)
-
-
 async def valkey_telemetry_subscriber():
-    # Compatibility entry point, now backed by a replayable stream.
-    await consume_stream("berry")
+    """
+    AWS-SCALABLE: Uses an isolated Valkey client for Pub/Sub wire listening, 
+    and the global valkey_manager.client for ultra-fast distributed caching.
+    Includes MQTT Envelope Unwrapping to handle stringified inner payloads.
+    """
+    logger.info("Starting Valkey Telemetry Subscriber...")
+    channel = os.environ.get("BERRY_VALKEY_CHANNEL", os.environ.get("VALKEY_CHANNEL", "hivemq.telemetry.events"))
+    
+    valkey_kwargs = {
+        "host": os.environ.get("BERRY_VALKEY_HOST", os.environ.get("VALKEY_HOST", "localhost")),
+        "port": int(os.environ.get("BERRY_VALKEY_PORT", os.environ.get("VALKEY_PORT", 6380))),
+        "decode_responses": True,
+        "health_check_interval": 30,
+        "retry_on_timeout": True
+    }
+    
+    # Secure Password Checking: Bypasses blank/null AUTH attempts
+    raw_pwd = os.environ.get("BERRY_VALKEY_PASS", os.environ.get("VALKEY_PASSWORD"))
+    if raw_pwd and isinstance(raw_pwd, str):
+        clean_pwd = raw_pwd.strip()
+        if clean_pwd and clean_pwd.lower() not in ["none", "null"]:
+            valkey_kwargs["password"] = clean_pwd
+            
+    while True:
+        pubsub_client = None
+        try:
+            pubsub_client = valkey.Valkey(**valkey_kwargs)
+            pubsub = pubsub_client.pubsub()
+            await pubsub.subscribe(channel)
+            
+            logger.info(f"Successfully subscribed to Valkey channel: {channel}")
+            
+            async for message in pubsub.listen():
+                if message["type"] == "message":
+                    try:
+                        # 1. Parse raw message payload
+                        raw_event = json.loads(message["data"])
+                        
+                        # 2. Recursive / robust JSON unwrapping
+                        payload = raw_event.get("payload") if isinstance(raw_event, dict) else raw_event
+                        if isinstance(payload, str):
+                            try:
+                                payload = json.loads(payload)
+                            except json.JSONDecodeError:
+                                pass
+                        if not isinstance(payload, dict):
+                            payload = raw_event if isinstance(raw_event, dict) else {}
 
+                        topic = raw_event.get("topic", "") if isinstance(raw_event, dict) else ""
+                        topic_parts = topic.split("/")
+                        topic_device_serial = topic_parts[1] if len(topic_parts) >= 2 and topic_parts[0] == "telemetry" else None
 
-async def sleep_telemetry_subscriber():
-    await consume_stream("sleep")
+                        if not isinstance(payload, dict):
+                            logger.warning("Parsed payload is not a dict, skipping. Type: %s", type(payload))
+                            continue
+
+                        # 3. DEFENSIVE DEVICE SERIAL EXTRACTION CHAIN
+                        device_dict = payload.get("device") if isinstance(payload.get("device"), dict) else {}
+                        device_serial = (
+                            device_dict.get("device_id") or
+                            payload.get("device_id") or
+                            topic_device_serial or  
+                            payload.get("client_id") 
+                        )
+                        
+                        if not device_serial:
+                            logger.warning("Pub/Sub message missing device_serial, skipping. Payload keys: %s", list(payload.keys()))
+                            continue
+
+                        # 4. DUAL-TOPIC NAMESPACE ROUTING
+                        topic = payload.get("topic") or raw_event.get("topic", "")
+                        device_type = device_dict.get("device_type") or payload.get("device_type")
+                        
+                        if "analytics" in topic:
+                            cache_key = f"telemetry:berry-analytics:{device_serial}"
+                        elif "berry-vitals" in topic or "vitals" in topic or device_type == "BM":
+                            cache_key = f"telemetry:berry-vitals:{device_serial}"
+                        else:
+                            raw_event_type = payload.get("event_type") or payload.get("schema") or "vitals"
+                            cache_key = f"telemetry:{raw_event_type}:{device_serial}"
+
+                        # 5. CACHE WRITE
+                        if valkey_manager.client:
+                            try:
+                                await valkey_manager.client.setex(cache_key, 3600, json.dumps(payload, default=str))
+                            except Exception as ce:
+                                logger.debug(f"Failed to cache payload in Valkey RAM: {ce}")
+                            
+                        # ─── ENTERPRISE DISTRIBUTED CACHE LOOKUP ───
+                        route_cache_key = f"route:{device_serial}"
+                        routing_info = None
+                        
+                        if valkey_manager.client:
+                            cached_route_str = await valkey_manager.client.get(route_cache_key)
+                            if cached_route_str:
+                                try:
+                                    routing_info = json.loads(cached_route_str)
+                                except Exception:
+                                    routing_info = None
+                        
+                        if not routing_info and db is not None:
+                            possible_serials = [device_serial, f"BM-{device_serial}", device_serial.replace("BM-", "")]
+                            device_doc = await db.devices.find_one(
+                                {"device_serial": {"$in": possible_serials}}, 
+                                {"assigned_patient_id": 1, "device_type": 1, "device_serial": 1}
+                            )
+                            
+                            if device_doc and device_doc.get("assigned_patient_id"):
+                                routing_info = {
+                                    "patient_id": device_doc["assigned_patient_id"],
+                                    "device_type": device_doc.get("device_type", "sleep_monitor")
+                                }
+                                if valkey_manager.client:
+                                    await valkey_manager.client.set(
+                                        route_cache_key, 
+                                        json.dumps(routing_info), 
+                                        ex=86400 
+                                    )
+                                    found_serial = device_doc.get("device_serial")
+                                    if found_serial and found_serial != device_serial:
+                                        await valkey_manager.client.set(
+                                            f"route:{found_serial}", 
+                                            json.dumps(routing_info), 
+                                            ex=86400 
+                                        )
+                        
+                        target_pid = (
+                            payload.get("patient", {}).get("patient_id")
+                            or payload.get("stream_auth", {}).get("patient_id")
+                        )
+                        assigned_pid = routing_info.get("patient_id") if routing_info else None
+                        patient_id = assigned_pid or target_pid
+
+                        # 6. Route instantly to WebSocket memory
+                        if patient_id:
+                            async def _resolve_and_publish(pid):
+                                try:
+                                    resolved_payload = await resolve_telemetry(pid)
+                                    await event_bus.publish(pid, wrap_telemetry_frame(pid, resolved_payload))
+                                except Exception as ex:
+                                    logger.error(f"Error publishing live telemetry frame for {pid}: {ex}")
+                            asyncio.create_task(_resolve_and_publish(patient_id))
+                            
+                    except Exception as e:
+                        logger.error(f"Error processing Valkey message payload: {e}", exc_info=True)
+                        
+        except TimeoutError:
+            # Idle channels trigger timeout in python drivers. Loop back to prevent listener death.
+            logger.debug("Valkey subscription channel idle. Resuming...")
+            await asyncio.sleep(0.5)
+            continue
+        except asyncio.CancelledError:
+            logger.info("Valkey subscriber task cancelled cleanly.")
+            break
+        except Exception as e:
+            logger.error(f"Valkey Subscriber Connection Interrupted. Retrying in 5s... {e}")
+            await asyncio.sleep(5)
+        finally:
+            if pubsub_client:
+                try:
+                    await pubsub_client.aclose()
+                except Exception:
+                    pass

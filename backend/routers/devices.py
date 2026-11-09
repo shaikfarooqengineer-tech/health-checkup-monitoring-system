@@ -34,10 +34,6 @@ async def register_device(
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    from backend.services.stream_contract import serial
-    device_data.device_serial = serial(device_data.device_serial)
-    if device_data.monitor_id:
-        device_data.monitor_id = serial(device_data.monitor_id)
     device_id = f"device_{uuid.uuid4().hex[:16]}"
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
@@ -45,8 +41,6 @@ async def register_device(
     doc = {
         "device_id": device_id,
         "device_serial": device_data.device_serial,
-        "monitor_id": device_data.monitor_id,
-        "gateway_id": device_data.gateway_id,
         "device_type": device_data.device_type,
         "firmware_version": device_data.firmware_version,
         "hospital_id": None,
@@ -214,8 +208,6 @@ async def assign_patient(device_id: str, body: DeviceAssignToPatient, request: R
             {"device_id": device_id, "assigned_patient_id": None},
             {"$set": {
                 "assigned_patient_id": body.patient_id,
-                "assigned_at": now_iso,
-                "telemetry_session_id": body.telemetry_session_id,
                 "status": "assigned_to_patient",
                 "updated_at": now_iso
             }},
@@ -232,7 +224,7 @@ async def assign_patient(device_id: str, body: DeviceAssignToPatient, request: R
     if updated is None:
         raise HTTPException(status_code=409, detail="Device was just assigned by another request")
 
-    await invalidate_device_cache(device)
+    await invalidate_device_cache(device["device_serial"])
     await log_activity(
         current_user.user_id, current_user.name,
         "assigned", "device", device["device_serial"],
@@ -270,8 +262,6 @@ async def unassign_device(device_id: str, request: Request):
         {"device_id": device_id, "assigned_patient_id": {"$ne": None}},
         {"$set": {
             "assigned_patient_id": None,
-            "assigned_at": None,
-            "telemetry_session_id": None,
             "status": new_status,
             "updated_at": now_iso
         }},
@@ -288,7 +278,7 @@ async def unassign_device(device_id: str, request: Request):
         f"Unassigned device {device['device_serial']} from patient"
     )
 
-    await invalidate_device_cache(device)
+    await invalidate_device_cache(device["device_serial"])
 
     if isinstance(updated.get("created_at"), str):
         updated["created_at"] = datetime.fromisoformat(updated["created_at"])

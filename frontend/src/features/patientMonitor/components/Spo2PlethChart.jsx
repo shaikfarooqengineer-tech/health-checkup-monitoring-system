@@ -10,9 +10,7 @@ export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnli
 
   const isOnline = isOnlineProp ?? (liveDoc?.devices?.BM?.is_online ?? false);
   const spo2Data = liveDoc?.devices?.BM?.waveforms?.spo2;
-  const probeOff = spo2Data?.probe_off ?? liveDoc?.devices?.BM?.probe_off;
-  const isProbeOff = probeOff === true;
-  const sampleRate = spo2Data?.sample_rate_hz;
+  const isProbeOff = spo2Data?.probe_off ?? liveDoc?.devices?.BM?.probe_off ?? false;
 
   // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
@@ -21,8 +19,6 @@ export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnli
     rendererRef.current = new MedicalWaveformRenderer(canvasRef.current, {
       sampleRate: 100,
       color: "#06b6d4", // Medical Phosphor Cyan
-      baseline: 64,
-      amplitude: 64,
     });
 
     resizeObserverRef.current = new ResizeObserver(() => {
@@ -40,12 +36,12 @@ export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnli
 
   // 2. Tab-Gated Rendering
   useEffect(() => {
-    if (activeTab === "BM" && isOnline) {
+    if (activeTab === "BM") {
       rendererRef.current?.start();
     } else {
       rendererRef.current?.stop();
     }
-  }, [activeTab, isOnline]);
+  }, [activeTab]);
 
   // 3. Data Ingestion & Probe-Off Handling
   useEffect(() => {
@@ -57,14 +53,7 @@ export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnli
     if (isProbeOff) {
       rendererRef.current.renderLeadOffFrame(); // Reuses flatline logic
     } else {
-      rendererRef.current.ingestBatch(samples, spo2Data?.gaps || [], {
-        sequenceStart: spo2Data?.sequence_start,
-        sessionId: liveDoc?.devices?.BM?.metadata?.session_id,
-        streamEpoch: liveDoc?.devices?.BM?.metadata?.stream_epoch,
-        monitorId: liveDoc?.devices?.BM?.device_id,
-        sampleRate: spo2Data?.sample_rate_hz,
-        sourceAgeMs: spo2Data?.timing?.source_age_ms,
-      });
+      rendererRef.current.ingestBatch(samples, spo2Data?.gaps || []);
     }
   }, [liveDoc, waveHistory, activeTab, spo2Data, isProbeOff]);
 
@@ -80,9 +69,9 @@ export default React.memo(function Spo2PlethChart({ liveDoc, waveHistory, isOnli
           Live SpO2 Plethysmograph [BM]
         </CardTitle>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono text-slate-500">25 mm/s · {sampleRate || "—"} Hz</span>
+          <span className="text-[10px] font-mono text-slate-500">25 mm/s · 100 Hz</span>
           <span className={`text-[10px] border px-2 py-0.5 rounded-full uppercase font-bold tracking-wider ${isOnline ? "bg-cyan-500/10 text-cyan-400 border-cyan-500/20" : "bg-rose-500/10 text-rose-400 border-rose-500/20"}`}>
-            {isOnline ? (isProbeOff ? "Probe off" : probeOff == null ? "Receiving · status unknown" : "Real-time") : "Offline"}
+            {isOnline ? "Real-time" : "Offline"}
           </span>
         </div>
       </CardHeader>

@@ -9,7 +9,7 @@
 //                            Drives UI state branching (no-device / waiting / live).
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback } from "react";
 import {
   CHART_MAX_POINTS,
   ALERT_MAX_ENTRIES,
@@ -19,7 +19,7 @@ import {
   TEMP_FEVER,
 } from "../utils/docHelpers";
 
-import { unseenBatch, streamKey } from "../utils/streamOrdering";
+const WAVE_MAX_POINTS = 300;
 
 // ─── Alert Derivation Config ────────────────────────────────────────────────
 
@@ -41,7 +41,7 @@ const FLAG_ALERT_MAP = [
 
 // ─── Hook ───────────────────────────────────────────────────────────────────
 
-export function useTelemetryProcessor(patientId) {
+export function useTelemetryProcessor() {
   // liveDoc: last real telemetry document. Never set to null after first live frame.
   const [liveDoc, setLiveDoc]               = useState(null);
   // connectionDoc: reflects the most recent packet from the server (any source).
@@ -58,13 +58,6 @@ export function useTelemetryProcessor(patientId) {
 
   // Ref for alert flag transition detection
   const flagStateRef = useRef({});
-  const waveSequences = useRef({});
-  useEffect(() => {
-    flagStateRef.current = {};
-    waveSequences.current = {};
-    setLiveDoc(null); setConnectionDoc(null); setHrHistory([]); setRrHistory([]);
-    setEcgWaveHistory([]); setSpo2WaveHistory([]); setAlertLog([]); setLastUpdate(null);
-  }, [patientId]);
 
   // ─── Bulk Initializer for Historical Data ─────────────────────────────
 
@@ -121,10 +114,7 @@ export function useTelemetryProcessor(patientId) {
 
   // ─── Process Live Stream Documents ─────────────────────────────────────
 
-  const processDoc = useCallback((incoming) => {
-    if (!incoming || (incoming.patient_id && patientId && incoming.patient_id !== patientId)) return;
-    const newDoc = { ...incoming, devices: incoming.devices ? Object.fromEntries(
-      Object.entries(incoming.devices).map(([type, d]) => [type, { ...d }])) : undefined };
+  const processDoc = useCallback((newDoc) => {
     // Always update connectionDoc — drives UI state decisions
     setConnectionDoc(newDoc);
 
@@ -230,16 +220,14 @@ export function useTelemetryProcessor(patientId) {
 
 
     // ── Waveform history (Supports nested v2.0.0 schema and flattened keys) ──
-    const bmSource = newDoc.devices?.BM;
-    const identity = streamKey(bmSource);
-    const ecgSamples = unseenBatch(bmSource?.waveforms?.ecg, waveSequences.current, identity + "|ecg")?.samples;
+    const ecgSamples = newDoc.devices?.BM?.waveforms?.ecg?.samples || newDoc.devices?.BM?.ecg_wave_batch;
     if (Array.isArray(ecgSamples) && ecgSamples.length > 0) {
       setEcgWaveHistory(prev => {
         const next = [...prev, ...ecgSamples];
         return next.length > WAVE_MAX_POINTS ? next.slice(-WAVE_MAX_POINTS) : next;
       });
     }
-    const spo2Samples = unseenBatch(bmSource?.waveforms?.spo2, waveSequences.current, identity + "|spo2")?.samples;
+    const spo2Samples = newDoc.devices?.BM?.waveforms?.spo2?.samples || newDoc.devices?.BM?.spo2_wave_batch;
     if (Array.isArray(spo2Samples) && spo2Samples.length > 0) {
       setSpo2WaveHistory(prev => {
         const next = [...prev, ...spo2Samples];
@@ -360,7 +348,7 @@ export function useTelemetryProcessor(patientId) {
     if (newAlerts.length > 0) {
       setAlertLog((prev) => [...newAlerts, ...prev].slice(0, ALERT_MAX_ENTRIES));
     }
-  }, [patientId]);
+  }, []);
 
   return {
     liveDoc,        // use for: charts, vitals, alerts, all telemetry widgets

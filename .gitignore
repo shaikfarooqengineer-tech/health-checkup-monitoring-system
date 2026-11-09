@@ -113,9 +113,3 @@ test_sub.py
 *.cursor
 
 tests/
-!/tests/
-/tests/*
-!/tests/__init__.py
-!/tests/conftest.py
-!/tests/test_pipeline_reliability.py
-!/backend/requirements-test.txt

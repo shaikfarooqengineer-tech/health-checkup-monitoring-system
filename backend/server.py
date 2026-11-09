@@ -14,7 +14,7 @@ from starlette.middleware.cors import CORSMiddleware
 from backend.config import _allowed_origins, logger
 from backend.db.mongo import client, db, create_indexes
 from backend.db.valkey_client import valkey_manager
-from backend.services.background_tasks import sync_last_seen, valkey_telemetry_subscriber, sleep_telemetry_subscriber
+from backend.services.background_tasks import sync_last_seen, valkey_telemetry_subscriber
 
 # Import feature routers
 from backend.routers import auth, hospitals, users, devices, telemetry
@@ -68,12 +68,35 @@ async def startup_create_indexes():
 @app.on_event("startup")
 async def start_background_tasks():
     """Initialize Valkey client pool and spawn async background subscriber and sync workers."""
-    valkey_manager.connect()
-    app.state.telemetry_tasks = [
-        asyncio.create_task(sync_last_seen()),
-        asyncio.create_task(valkey_telemetry_subscriber()),
-        asyncio.create_task(sleep_telemetry_subscriber()),
-    ]
+    if db is None:
+        logger.warning("start_background_tasks: db not ready, skipping background workers")
+        return
+
+    try:
+        if not valkey_manager.client:
+            valkey_kwargs = {
+                "host": os.environ.get("VALKEY_HOST", "localhost"),
+                "port": int(os.environ.get("VALKEY_PORT", 6379)),
+                "decode_responses": True,
+                "health_check_interval": 30,
+                "retry_on_timeout": True
+            }
+            raw_pwd = os.environ.get("VALKEY_PASSWORD")
+            if raw_pwd and isinstance(raw_pwd, str):
+                clean_pwd = raw_pwd.strip()
+                if clean_pwd and clean_pwd.lower() not in ["none", "null"]:
+                    valkey_kwargs["password"] = clean_pwd
+                    
+            valkey_manager.client = valkey.Valkey(**valkey_kwargs)
+        
+        asyncio.create_task(sync_last_seen())
+        logger.info("sync_last_seen background task started")
+
+        asyncio.create_task(valkey_telemetry_subscriber())
+        logger.info("Valkey Telemetry Subscriber background task started successfully.")
+
+    except Exception as e:
+        logger.error(f"Error starting background tasks: {e}")
 
 
 # ─── Shutdown Lifecycle Handlers ──────────────────────────────────────────────
@@ -81,45 +104,8 @@ async def start_background_tasks():
 @app.on_event("shutdown")
 async def shutdown_db_client():
     """Close MongoDB client connection pool and Valkey pool on application shutdown."""
-    for task in getattr(app.state, "telemetry_tasks", []):
-        task.cancel()
-    await asyncio.gather(*getattr(app.state, "telemetry_tasks", []), return_exceptions=True)
-    from backend.core.connection_manager import manager
-    await manager.close()
     if client:
         client.close()
         logger.info("MongoDB client pool closed.")
-    from backend.db import mongo
-    if mongo.berry_client is not None:
-        mongo.berry_client.close()
-    if mongo.sleep_client is not None:
-        mongo.sleep_client.close()
     if valkey_manager:
         await valkey_manager.close()
-
-@app.get("/health/telemetry")
-async def telemetry_health():
-    import time
-    from fastapi.responses import JSONResponse
-    from backend.db import mongo
-    from backend.services.background_tasks import metrics
-    checks = {}
-    for domain in ("berry", "sleep"):
-        client = valkey_manager.for_domain(domain)
-        try:
-            checks[domain] = bool(client and await asyncio.wait_for(client.ping(), 2))
-        except Exception:
-            checks[domain] = False
-    databases = {}
-    for name, database in (("assignment", mongo.db), ("berry", mongo.berry_db), ("sleep", mongo.telemetry_db)):
-        try:
-            databases[name] = bool(database is not None and await asyncio.wait_for(database.command("ping"), 2))
-        except Exception:
-            databases[name] = False
-    ready = all(checks.values()) and all(databases.values()) and mongo.indexes_ready
-    domains = {}
-    for domain, values in metrics.items():
-        domains[domain] = {**values, "last_received_age_s":
-            time.time() - values["last_received_at"] if values["last_received_at"] else None}
-    return JSONResponse({"ready": ready, "valkey": checks, "mongo": databases, "indexes_ready": mongo.indexes_ready,
-                         "domains": domains}, status_code=200 if ready else 503)
