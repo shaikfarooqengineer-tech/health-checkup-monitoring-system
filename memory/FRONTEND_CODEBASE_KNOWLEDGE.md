@@ -1,5 +1,23 @@
 # FRONTEND CODEBASE KNOWLEDGE
 
+## Medical Waveform Rendering Completion (2026-11-15)
+
+- Follow-up morphology correction added `waveformSignalProcessor.js`: payload diagnostics, explicit `raw_adc` versus `processed` mode, raw ADC normalization, conservative SpO2 baseline/AC extraction, moving-average smoothing, and outlier suppression.
+- The renderer now plots every sample due at the configured sample rate and maps each sample to its own spatial position instead of drawing only the latest sample per RAF frame.
+
+- Waveform channels are normalized before rendering with `sample_rate_hz`, `adc_resolution_bits`, `gain`, `freeze_threshold_ms`, polarity, vertical scale, and freshness age. Missing metadata uses explicit channel defaults and emits `[WF-WARN]` diagnostics.
+- `WaveformRingBuffer` supports reusable `consumeInto()` reads, NaN gap sentinels, overflow accounting, and keeps waveform samples outside React state.
+- `MedicalWaveformRenderer` now uses hardware-aware ADC midpoint/gain normalization, continuous time-based spatial cursor movement, baseline rendering during empty queues, localized erase-beam wrap-around, lead/probe-off states, stale freeze mode, high-DPI scaling, and guarded error shutdown.
+- ECG and SpO2 panels use custom memo comparison and renderer-side buffer polling so sample arrival does not drive component renders. React updates remain limited to metadata, signal state, tab, and renderer error changes.
+- Added focused unit coverage for ring-buffer reuse/overflow, NaN gaps, ADC midpoint/gain/polarity, and catastrophic input rejection.
+
+## Waveform Renderer Update (2026-11-13)
+
+- `useTelemetryProcessor` now keeps ECG and SpO2 samples in persistent `WaveformRingBuffer` instances rather than React state arrays. The processor validates `sequence_start`/`sequence_end`, injects `NaN` sentinels for missing samples, and exposes `ecgBuffer`, `spo2Buffer`, `isLeadOff`, and `isProbeOff`.
+- `MedicalWaveformRenderer` uses preallocated `Float32Array` FIFO storage, device-pixel-ratio-aware canvas sizing, erase/draw sweep rendering, NaN line breaks, tab-gated animation, and guarded error callbacks.
+- `EcgWaveformPanel` and `Spo2PlethChart` consume buffer deltas, start/stop RAF only for the BM tab, and are protected by `WaveformErrorBoundary`.
+- `wfLogger` provides structured `[WF-INFO]`, `[WF-WARN]`, and `[WF-ERR]` diagnostics for filtering in browser console output.
+
 - **Title**: FRONTEND CODEBASE KNOWLEDGE
 - **Generated From**: Deep analysis of `c:\olt-innovation-team-portal\health-check-up-monitoring-system\frontend`
 - **Analysis Status**: Complete / Fully Verified
@@ -510,3 +528,10 @@ ews2_score or cardiac_risk_label, ensuring alerts are not suppressed or triggere
 
 
 
+- Waveform runtime note (2026-11-15): the renderer is the sole consumer of the mutable waveform buffers; React effects do not drain samples. The live metadata is passed through per-channel configuration, and device freshness must be read from the metric-keyed `signal_quality.data_freshness` entries. The erase beam is localized to the newly traversed strip to avoid erasing valid trace ahead of the cursor.
+- Continuity correction (2026-11-15): sequence discontinuities are logged but are no longer expanded into large synthetic NaN runs. A transport underrun now renders a connected baseline; only explicit invalid source samples, lead/probe-off, and stale state may interrupt waveform continuity. The renderer remains the sole buffer consumer.
+- Waveform continuity implementation (2026-11-15): renderer mode transitions now draw a controlled connector rather than restarting the path at the same x-coordinate. Queue underruns render baseline samples, and the erase beam repaints the local baseline after restoring grid pixels. This prevents dark holes and isolated dashes during packet bursts.
+- Display cleanup (2026-11-15): the erase beam clears and restores only grid pixels; it no longer paints the channel baseline across every erased strip. This prevents a persistent center horizontal line from appearing in ECG and SpO2 canvases while preserving waveform rendering.
+- Center-line removal (2026-11-15): renderer underruns and explicit invalid intervals now advance the sweep without painting a synthetic baseline. This removes the persistent horizontal center line from both waveform canvases; valid samples continue to render normally and restart cleanly after an interruption.
+- Visibility-resume lifecycle (2026-11-15): `MedicalWaveformRenderer` pauses RAF and sample consumption on `document.visibilitychange`, waits two layout frames before resuming, ignores hidden-time elapsed duration, preserves cursor ratio across real resizes, and retains only a short latest prebuffer to prevent compressed catch-up bursts. Components destroy listeners on unmount and only stop on tab deactivation.
+- Canvas initialization fix (2026-11-15): `resize()` now distinguishes an uninitialized renderer layout from an unchanged layout. Previously the first measurement compared the DOM rectangle with itself and returned early, leaving canvases at the browser default 300×150 backing size and producing blank waveform panels. Initial measurement now always establishes DPR-scaled backing dimensions.

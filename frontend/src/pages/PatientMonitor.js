@@ -142,8 +142,12 @@ export default function PatientMonitor() {
     connectionDoc,
     hrHistory,
     rrHistory,
-    ecgWaveHistory,
-    spo2WaveHistory,
+    ecgBuffer,
+    spo2Buffer,
+    isLeadOff,
+    isProbeOff,
+    ecgConfig,
+    spo2Config,
     alertLog,
     lastUpdate,
     processDoc,
@@ -624,8 +628,8 @@ export default function PatientMonitor() {
             />
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <EcgWaveformPanel liveDoc={liveDoc} waveHistory={ecgWaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
-            <Spo2PlethChart liveDoc={liveDoc} waveHistory={spo2WaveHistory} isOnline={isDeviceOnline} activeTab={activeTab} />
+            <EcgWaveformPanel buffer={ecgBuffer} config={ecgConfig} isLeadOff={isLeadOff} isOnline={isDeviceOnline} activeTab={activeTab} />
+            <Spo2PlethChart buffer={spo2Buffer} config={spo2Config} isProbeOff={isProbeOff} isOnline={isDeviceOnline} activeTab={activeTab} />
           </div>
           <div className="grid grid-cols-1 gap-6">
             <AlertPanel alertLog={alertLog} />

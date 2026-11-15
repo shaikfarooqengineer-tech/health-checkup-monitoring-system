@@ -1,24 +1,48 @@
-import React, { useEffect, useRef } from "react";
+// ═══════════════════════════════════════════════════════════════════════════
+// FILE: src/features/patientMonitor/components/EcgWaveformPanel.jsx
+// PURPOSE: ECG waveform presentation component for the Bedside Monitor.
+//          Initializes and manages MedicalWaveformRenderer for ECG data.
+//          Provides responsive canvas rendering, tab-gated execution,
+//          lead-off detection, signal-loss indication, and renderer
+//          error handling.
+//          Renders real-time ECG visualization only when the BM tab
+//          is active to reduce CPU/GPU utilization.
+// ═══════════════════════════════════════════════════════════════════════════
+
+import React, { useEffect, useRef, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Activity } from "lucide-react";
 import { MedicalWaveformRenderer } from "../utils/medicalWaveformRenderer";
+import WaveformErrorBoundary from "./WaveformErrorBoundary";
 
-export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOnline: isOnlineProp, activeTab }) {
+function propsEqual(previous, next) {
+  const a = previous.config || {}; const b = next.config || {};
+  const metadataKeys = ["sampleRateHz", "adcResolutionBits", "gain", "freezeThresholdMs", "verticalScale", "polarity", "units", "mode"];
+  const staleChanged = (a.ageMs > a.freezeThresholdMs) !== (b.ageMs > b.freezeThresholdMs);
+  return previous.buffer === next.buffer && previous.activeTab === next.activeTab && previous.isOnline === next.isOnline && previous.isLeadOff === next.isLeadOff && !staleChanged && metadataKeys.every((key) => a[key] === b[key]);
+}
+
+function EcgWaveformPanel({ buffer, config = {}, isOnline = false, activeTab, isLeadOff = false }) {
   const canvasRef = useRef(null);
   const rendererRef = useRef(null);
   const resizeObserverRef = useRef(null);
 
-  // Derive state with props and nested v2.0.0 payload fallbacks
-  const isOnline = isOnlineProp ?? (liveDoc?.devices?.BM?.is_online ?? false);
-  const ecgData = liveDoc?.devices?.BM?.waveforms?.ecg;
-  const isLeadOff = ecgData?.lead_off ?? liveDoc?.devices?.BM?.lead_off ?? false;
+  const [rendererError, setRendererError] = useState(false);
 
   // 1. Initialization & Responsive Grid Setup
   useEffect(() => {
     if (!canvasRef.current) return;
 
     rendererRef.current = new MedicalWaveformRenderer(canvasRef.current, {
-      sampleRate: 250,
+      channelType: "ecg",
+      sourceBuffer: buffer,
+      sampleRateHz: config.sampleRateHz,
+      adcResolutionBits: config.adcResolutionBits,
+      gain: config.gain,
+      freezeThresholdMs: config.freezeThresholdMs,
+      verticalScale: config.verticalScale,
+      polarity: config.polarity,
+      onError: () => setRendererError(true),
       color: "#00FF41", // Medical Phosphor Green
     });
 
@@ -28,37 +52,34 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
     });
     resizeObserverRef.current.observe(canvasRef.current);
 
-    // Start the internal Canvas animation loop
-    rendererRef.current.start();
-
     return () => {
-      rendererRef.current?.stop();
+      rendererRef.current?.destroy();
       resizeObserverRef.current?.disconnect();
     };
-  }, []);
+  }, [buffer]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    try {
+      renderer.configure(config);
+    } catch (error) {
+      setRendererError(true);
+    }
+  }, [config.sampleRateHz, config.adcResolutionBits, config.gain, config.freezeThresholdMs, config.verticalScale, config.polarity, config.units, config.mode]);
+
+  useEffect(() => {
+    rendererRef.current?.updateSignalState({ leadOff: isLeadOff, ageMs: config.ageMs });
+  }, [isLeadOff, config.ageMs]);
 
   // 2. UX RULE: Tab-Gated Rendering (Pause/Resume to save CPU/GPU)
   useEffect(() => {
     if (activeTab === "BM") {
       rendererRef.current?.start();
     } else {
-      rendererRef.current?.stop(); // Halt loop when viewing Sleep Monitor tab
+      rendererRef.current?.stop();
     }
   }, [activeTab]);
-
-  // 3. Data Ingestion & Lead-Off Handling
-  useEffect(() => {
-    if (!rendererRef.current || activeTab !== "BM") return;
-
-    const samples = ecgData?.samples || liveDoc?.devices?.BM?.ecg_wave_batch || waveHistory;
-    if (!samples || !Array.isArray(samples) || samples.length === 0) return;
-
-    if (isLeadOff) {
-      rendererRef.current.renderLeadOffFrame();
-    } else {
-      rendererRef.current.ingestBatch(samples, ecgData?.gaps || []);
-    }
-  }, [liveDoc, waveHistory, activeTab, ecgData, isLeadOff]);
 
   // Strict Tab Gating: Zero DOM rendering if not on BM tab
   if (activeTab !== "BM") {
@@ -66,6 +87,7 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
   }
 
   return (
+    <WaveformErrorBoundary>
     <Card className={`border border-slate-100 dark:border-slate-800 bg-slate-900 shadow-sm overflow-hidden relative transition-opacity duration-300 ${!isOnline ? "opacity-60" : ""}`}>
       <CardHeader className="pb-2 pt-4 px-4 flex flex-row items-center justify-between space-y-0">
         <CardTitle className={`text-sm font-semibold flex items-center gap-2 ${isOnline ? "text-emerald-400" : "text-slate-400"}`}>
@@ -90,7 +112,12 @@ export default React.memo(function EcgWaveformPanel({ liveDoc, waveHistory, isOn
             ⚠ ECG LEAD OFF
           </div>
         )}
+        {rendererError && <div className="absolute inset-0 flex items-center justify-center bg-slate-950/90 text-sm text-amber-300">Waveform Unavailable</div>}
+        {!rendererError && config.ageMs > config.freezeThresholdMs && <div className="absolute top-2 right-2 text-xs font-mono text-rose-300 bg-black/70 px-3 py-1 rounded border border-rose-500/30">SIGNAL LOST</div>}
       </CardContent>
     </Card>
+    </WaveformErrorBoundary>
   );
-});
+}
+
+export default React.memo(EcgWaveformPanel, propsEqual);

@@ -10,6 +10,9 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { useState, useRef, useCallback } from "react";
+import { WaveformRingBuffer } from "../utils/WaveformRingBuffer";
+import { wfLog } from "../utils/wfLogger";
+import { inspectWaveformBatch, waveformMetadata } from "../utils/waveformSignalProcessor";
 import {
   CHART_MAX_POINTS,
   ALERT_MAX_ENTRIES,
@@ -18,8 +21,6 @@ import {
   SPO2_CRITICAL,
   TEMP_FEVER,
 } from "../utils/docHelpers";
-
-const WAVE_MAX_POINTS = 300;
 
 // ─── Alert Derivation Config ────────────────────────────────────────────────
 
@@ -48,13 +49,19 @@ export function useTelemetryProcessor() {
   const [connectionDoc, setConnectionDoc]   = useState(null);
   const [hrHistory, setHrHistory]           = useState([]);
   const [rrHistory, setRrHistory]           = useState([]);
-  const [ecgWaveHistory, setEcgWaveHistory] = useState([]);
-  const [spo2WaveHistory, setSpo2WaveHistory] = useState([]);
+  const ecgBufferRef = useRef(null);
+  const spo2BufferRef = useRef(null);
+  if (!ecgBufferRef.current) ecgBufferRef.current = new WaveformRingBuffer(10000);
+  if (!spo2BufferRef.current) spo2BufferRef.current = new WaveformRingBuffer(10000);
+  const ecgBuffer = ecgBufferRef.current;
+  const spo2Buffer = spo2BufferRef.current;
+  const sequenceRef = useRef({ ecg: null, spo2: null });
+  const waveformFlagsRef = useRef({ isLeadOff: false, isProbeOff: false });
+  const waveformConfigRef = useRef({ ecg: {}, spo2: {} });
+  const waveformDiagnosticsRef = useRef({ ecg: false, spo2: false });
 
   const [alertLog, setAlertLog]             = useState([]);
   const [lastUpdate, setLastUpdate]         = useState(null);
-
-  const WAVE_MAX_POINTS = 500; // Define max waveform history length
 
   // Ref for alert flag transition detection
   const flagStateRef = useRef({});
@@ -219,21 +226,52 @@ export function useTelemetryProcessor() {
 
 
 
-    // ── Waveform history (Supports nested v2.0.0 schema and flattened keys) ──
-    const ecgSamples = newDoc.devices?.BM?.waveforms?.ecg?.samples || newDoc.devices?.BM?.ecg_wave_batch;
-    if (Array.isArray(ecgSamples) && ecgSamples.length > 0) {
-      setEcgWaveHistory(prev => {
-        const next = [...prev, ...ecgSamples];
-        return next.length > WAVE_MAX_POINTS ? next.slice(-WAVE_MAX_POINTS) : next;
-      });
-    }
-    const spo2Samples = newDoc.devices?.BM?.waveforms?.spo2?.samples || newDoc.devices?.BM?.spo2_wave_batch;
-    if (Array.isArray(spo2Samples) && spo2Samples.length > 0) {
-      setSpo2WaveHistory(prev => {
-        const next = [...prev, ...spo2Samples];
-        return next.length > WAVE_MAX_POINTS ? next.slice(-WAVE_MAX_POINTS) : next;
-      });
-    }
+    // ── Waveform ingestion: mutable buffers keep samples out of React state ──
+    const waveforms = newDoc.devices?.BM?.waveforms || {};
+    const ingest = (name, buffer, channel, fallbackKey) => {
+      const signalQuality = newDoc.devices?.BM?.signal_quality || {};
+      const metricName = name === "spo2" ? "spo2" : "hr";
+      const freshness = channel?.signal_quality?.data_freshness
+        || signalQuality.data_freshness?.[metricName]
+        || {};
+      const ageMs = Number(freshness.age_ms ?? freshness.source_age_ms ?? channel?.timing?.source_age_ms ?? 0);
+      const config = { ...waveformMetadata(channel || {}, name), ageMs };
+      const missingMetadata = ["sample_rate_hz", "adc_resolution_bits", "gain", "freeze_threshold_ms"].filter((key) => channel?.[key] == null);
+      if (missingMetadata.length) wfLog.warn("TelemetryProcessor", `${name.toUpperCase()} waveform metadata fallback`, { missingMetadata, defaults: config });
+      waveformConfigRef.current[name] = config;
+      const samples = Array.isArray(channel?.samples) ? channel.samples : newDoc.devices?.BM?.[fallbackKey];
+      const start = Number.isFinite(channel?.sequence_start) ? channel.sequence_start : null;
+      const end = Number.isFinite(channel?.sequence_end) ? channel.sequence_end : null;
+      const expected = sequenceRef.current[name];
+      const sampleSequence = start != null && end != null && Array.isArray(samples) && (end - start + 1 === samples.length);
+      // Do not materialize packet loss as a large NaN run. The live device
+      // sequence identifies waveform ordering, but packet cadence and the
+      // declared sample rate are not guaranteed to match. Turning the whole
+      // sequence delta into NaNs creates artificial holes in the canvas.
+      // The renderer handles an actually empty queue as a connected baseline;
+      // explicit NaNs remain reserved for channel-provided invalid samples.
+      if (sampleSequence && start != null && expected != null && start > expected) {
+        wfLog.warn("TelemetryProcessor", `${name.toUpperCase()} packet gap; preserving curve continuity`, {
+          expectedNextSequence: expected,
+          sequenceStart: start,
+          missingSamples: start - expected,
+        });
+      }
+      if (Array.isArray(samples) && samples.length) buffer.pushBatch(samples);
+      if (Array.isArray(samples) && samples.length && !waveformDiagnosticsRef.current[name]) {
+        wfLog.info("TelemetryProcessor", `${name.toUpperCase()} waveform batch diagnostics`, inspectWaveformBatch(samples, config));
+        waveformDiagnosticsRef.current[name] = true;
+      }
+      sequenceRef.current[name] = sampleSequence ? end + 1 : expected;
+    };
+    ingest("ecg", ecgBuffer, waveforms.ecg, "ecg_wave_batch");
+    ingest("spo2", spo2Buffer, waveforms.spo2, "spo2_wave_batch");
+    waveformFlagsRef.current = {
+      isLeadOff: Boolean(waveforms.ecg?.lead_off ?? newDoc.devices?.BM?.lead_off),
+      isProbeOff: Boolean(waveforms.spo2?.probe_off ?? newDoc.devices?.BM?.probe_off),
+      ecgAgeMs: waveformConfigRef.current.ecg.ageMs ?? 0,
+      spo2AgeMs: waveformConfigRef.current.spo2.ageMs ?? 0,
+    };
 
     // ── Alert derivation from flag transitions ───────────────────────────
 
@@ -355,8 +393,13 @@ export function useTelemetryProcessor() {
     connectionDoc,  // use for: UI state branching (no-device / waiting / live)
     hrHistory,
     rrHistory,
-    ecgWaveHistory,
-    spo2WaveHistory,
+    ecgBuffer,
+    spo2Buffer,
+    isLeadOff: waveformFlagsRef.current.isLeadOff,
+    isProbeOff: waveformFlagsRef.current.isProbeOff,
+    ecgConfig: waveformConfigRef.current.ecg,
+    spo2Config: waveformConfigRef.current.spo2,
+    waveformFlags: waveformFlagsRef.current,
     alertLog,
     lastUpdate,
     processDoc,

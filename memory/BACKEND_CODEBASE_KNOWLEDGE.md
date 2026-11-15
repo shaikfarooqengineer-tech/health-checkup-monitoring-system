@@ -1318,3 +1318,15 @@ esolve_telemetry(). The real-time 1Hz streaming path is now a strictly non-block
 - **Integration Note**: The frontend now accepts nested waveform timing metadata without dropping telemetry frames, preserving the existing Valkey-to-WebSocket contract.
 - **Reload Follow-up**: `_resolve_berry_device` now safely handles an empty BP history array during initial cached snapshot resolution; this prevented the WebSocket endpoint's non-fatal snapshot handler from swallowing the first live frame and leaving the frontend in its loading state.
 - **Fallback Follow-up**: Stale but non-empty Valkey telemetry is preserved when MongoDB returns an empty fallback document, allowing the initial WebSocket snapshot to provide last-known vitals after a browser reload.
+# Backend/Frontend Telemetry Contract Note (2026-11-13)
+
+- No backend source changes were required for this renderer work. The frontend consumes the existing nested `devices.BM.waveforms.ecg` and `devices.BM.waveforms.spo2` contract.
+- The waveform channels may provide `samples`, `sequence_start`, `sequence_end`, `lead_off`, and `probe_off`; missing waveform data remains safe because the frontend falls back to empty batches and inserts gap sentinels when sequence metadata shows loss.
+# Medical Waveform Contract Verification (2026-11-15)
+
+- Backend `WaveformChannel` already carries `sample_rate_hz`, `sequence_start`, `sequence_end`, `freeze_threshold_ms`, `gain`, `adc_resolution_bits`, lead/probe flags, and optional signal-quality metadata. The model now explicitly preserves `signal_quality` on waveform channels.
+- The existing Berry telemetry resolver and MongoDB/Valkey paths remain unchanged for waveform routing; frontend normalization consumes the nested `devices.BM.waveforms` contract.
+- Live contract verification (2026-11-15): Valkey `telemetry:berry-vitals:pi-device-001` contains raw ADC counts. ECG reports 8-bit, gain 1.0, 250 Hz; SpO2 reports 7-bit, gain 2.0, 100 Hz. Both channels include sequence bounds and a one-second window. Device freshness is metric-keyed under `signal_quality.data_freshness` (for example `hr` and `spo2`), not a single flat `age_ms` object.
+- Waveform continuity note (2026-11-15): live packets can have sequence gaps while their declared sample rate/window metadata is inconsistent. Frontend consumers must preserve packet samples and report the gap rather than interpreting the sequence delta as a drawable NaN duration. This avoids manufacturing large visual holes from transport cadence.
+- Frontend contract implication (2026-11-15): packet timing gaps must not be expanded into visual NaN durations when the transport cadence is uncertain. The frontend preserves ordered packet samples and handles missing arrival time with a connected baseline; backend sequence metadata remains diagnostic until its timing semantics are formally documented.
+- Frontend lifecycle note (2026-11-15): no backend changes are required for screen-switch recovery. The frontend intentionally pauses consumption while hidden and resumes from the latest bounded buffer window; backend packet timing remains unchanged.

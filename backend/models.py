@@ -392,9 +392,13 @@ class WaveformChannel(BaseModel):
     freeze_threshold_ms: Optional[int] = 150
     gain: Optional[float] = 1.0
     units: Optional[str] = "adc_counts"
+    signal_mode: Optional[str] = "raw_adc"
+    polarity: Optional[int] = 1
+    vertical_scale: Optional[float] = None
     adc_resolution_bits: Optional[int] = 8
     lead_off: Optional[bool] = False
     probe_off: Optional[bool] = False
+    signal_quality: Optional[Dict[str, Any]] = None
 
 class SignalQuality(BaseModel):
     model_config = ConfigDict(extra="ignore")

@@ -37,9 +37,19 @@ const WaveformChannelSchema = z.object({
   freeze_threshold_ms: z.number().nullable().optional(),
   gain: z.number().nullable().optional(),
   units: z.string().nullable().optional(),
+  signal_mode: z.enum(["raw_adc", "processed"]).nullable().optional(),
+  polarity: z.number().nullable().optional(),
+  vertical_scale: z.number().nullable().optional(),
   adc_resolution_bits: z.number().nullable().optional(),
   lead_off: z.boolean().nullable().optional(),
   probe_off: z.boolean().nullable().optional(),
+  signal_quality: z.object({
+    data_freshness: z.object({
+      age_ms: z.number().nullable().optional(),
+      source_age_ms: z.number().nullable().optional(),
+      stale: z.boolean().nullable().optional(),
+    }).passthrough().optional(),
+  }).passthrough().optional(),
   timing: WaveformTimingSchema,
 }).passthrough();
 
