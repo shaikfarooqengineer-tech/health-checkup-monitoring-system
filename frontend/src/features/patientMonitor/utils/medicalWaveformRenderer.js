@@ -245,6 +245,17 @@ export class MedicalWaveformRenderer {
     this.animationFrameId = null;
   }
 
+  destroy() {
+    this.stop();
+    this.visibilityPaused = true;
+    this.resumePending = false;
+    if (this.handleVisibility) {
+      document.removeEventListener("visibilitychange", this.handleVisibility);
+      this.handleVisibility = null;
+    }
+    this.sourceBuffer = null;
+  }
+
   _loop(currentTime) {
     if (!this.isRunning) return;
     try {
