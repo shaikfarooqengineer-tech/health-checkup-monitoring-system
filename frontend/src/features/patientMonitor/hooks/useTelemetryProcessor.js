@@ -13,6 +13,7 @@ import { useState, useRef, useCallback } from "react";
 import { WaveformRingBuffer } from "../utils/WaveformRingBuffer";
 import { wfLog } from "../utils/wfLogger";
 import { inspectWaveformBatch, waveformMetadata } from "../utils/waveformSignalProcessor";
+import { validateWaveformPacket, WAVEFORM_STATUS } from "../utils/waveformTimingValidator";
 import {
   CHART_MAX_POINTS,
   ALERT_MAX_ENTRIES,
@@ -235,11 +236,15 @@ export function useTelemetryProcessor() {
         || signalQuality.data_freshness?.[metricName]
         || {};
       const ageMs = Number(freshness.age_ms ?? freshness.source_age_ms ?? channel?.timing?.source_age_ms ?? 0);
-      const config = { ...waveformMetadata(channel || {}, name), ageMs };
+      const validation = validateWaveformPacket({
+        ...(channel || {}),
+        waveform_integrity: channel?.waveform_integrity || signalQuality.waveform_integrity?.[name],
+      }, name);
+      const config = { ...waveformMetadata(channel || {}, name), ageMs, integrityStatus: validation.status, integrityReason: validation.reason };
       const missingMetadata = ["sample_rate_hz", "adc_resolution_bits", "gain", "freeze_threshold_ms"].filter((key) => channel?.[key] == null);
       if (missingMetadata.length) wfLog.warn("TelemetryProcessor", `${name.toUpperCase()} waveform metadata fallback`, { missingMetadata, defaults: config });
       waveformConfigRef.current[name] = config;
-      const samples = Array.isArray(channel?.samples) ? channel.samples : newDoc.devices?.BM?.[fallbackKey];
+      const samples = validation.samples;
       const start = Number.isFinite(channel?.sequence_start) ? channel.sequence_start : null;
       const end = Number.isFinite(channel?.sequence_end) ? channel.sequence_end : null;
       const expected = sequenceRef.current[name];
@@ -257,7 +262,15 @@ export function useTelemetryProcessor() {
           missingSamples: start - expected,
         });
       }
-      if (Array.isArray(samples) && samples.length) buffer.pushBatch(samples);
+      if (validation.status === WAVEFORM_STATUS.VALID_TIMED_SIGNAL || validation.status === WAVEFORM_STATUS.VALID_BURST_SIGNAL) {
+        if (sampleSequence && expected != null && start < expected) {
+          wfLog.warn("TelemetryProcessor", `${name.toUpperCase()} duplicate or out-of-order packet ignored`, { expected, sequenceStart: start, sequenceEnd: end });
+        } else if (samples.length) {
+          buffer.pushBatch(samples);
+        }
+      } else if (samples.length) {
+        wfLog.warn("TelemetryProcessor", `${name.toUpperCase()} waveform withheld`, { status: validation.status, reason: validation.reason });
+      }
       if (Array.isArray(samples) && samples.length && !waveformDiagnosticsRef.current[name]) {
         wfLog.info("TelemetryProcessor", `${name.toUpperCase()} waveform batch diagnostics`, inspectWaveformBatch(samples, config));
         waveformDiagnosticsRef.current[name] = true;
@@ -271,6 +284,8 @@ export function useTelemetryProcessor() {
       isProbeOff: Boolean(waveforms.spo2?.probe_off ?? newDoc.devices?.BM?.probe_off),
       ecgAgeMs: waveformConfigRef.current.ecg.ageMs ?? 0,
       spo2AgeMs: waveformConfigRef.current.spo2.ageMs ?? 0,
+      ecgIntegrityStatus: waveformConfigRef.current.ecg.integrityStatus,
+      spo2IntegrityStatus: waveformConfigRef.current.spo2.integrityStatus,
     };
 
     // ── Alert derivation from flag transitions ───────────────────────────

@@ -84,11 +84,17 @@ export class MedicalWaveformRenderer {
     this.state = "RUNNING";
   }
 
-  updateSignalState({ leadOff = false, probeOff = false, ageMs = 0 } = {}) {
+  updateSignalState({ leadOff = false, probeOff = false, ageMs = 0, integrityStatus = null } = {}) {
     const wasFrozen = this.state === "FROZEN_STALE";
+    const wasUnavailable = this.state === "SIGNAL_UNAVAILABLE";
     const off = this.channelType === "ecg" ? leadOff : probeOff;
     if (off) {
       this.state = this.channelType === "ecg" ? "LEAD_OFF" : "PROBE_OFF";
+      return;
+    }
+    if (["NO_SIGNAL", "INVALID_SIGNAL", "TIMING_MISMATCH", "SEQUENCE_GAP"].includes(integrityStatus)) {
+      this.state = "SIGNAL_UNAVAILABLE";
+      if (this.isRunning) this.stop();
       return;
     }
     if (Number.isFinite(ageMs) && ageMs > this.metadata.freezeThresholdMs) {
@@ -106,7 +112,7 @@ export class MedicalWaveformRenderer {
       this.staleLogged = false;
     }
     this.state = "RUNNING";
-    if (wasFrozen) this.start();
+    if (wasFrozen || wasUnavailable) this.start();
   }
 
   attachBuffer(buffer) { this.sourceBuffer = buffer; }

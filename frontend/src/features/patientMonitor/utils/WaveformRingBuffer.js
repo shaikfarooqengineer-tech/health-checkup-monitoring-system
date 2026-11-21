@@ -44,9 +44,8 @@ export class WaveformRingBuffer {
     if (!target || available <= 0) return 0;
     const count = Math.min(available, target.length);
     const start = (this.writeIndex - available + this.capacity) % this.capacity;
-    const offset = available - count;
-    for (let i = 0; i < count; i += 1) target[i] = this.data[(start + offset + i) % this.capacity];
-    this.readCount = this.totalWritten - (available - count);
+    for (let i = 0; i < count; i += 1) target[i] = this.data[(start + i) % this.capacity];
+    this.readCount += count;
     return count;
   }
 

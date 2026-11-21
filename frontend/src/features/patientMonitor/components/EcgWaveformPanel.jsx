@@ -19,7 +19,7 @@ function propsEqual(previous, next) {
   const a = previous.config || {}; const b = next.config || {};
   const metadataKeys = ["sampleRateHz", "adcResolutionBits", "gain", "freezeThresholdMs", "verticalScale", "polarity", "units", "mode"];
   const staleChanged = (a.ageMs > a.freezeThresholdMs) !== (b.ageMs > b.freezeThresholdMs);
-  return previous.buffer === next.buffer && previous.activeTab === next.activeTab && previous.isOnline === next.isOnline && previous.isLeadOff === next.isLeadOff && !staleChanged && metadataKeys.every((key) => a[key] === b[key]);
+  return previous.buffer === next.buffer && previous.activeTab === next.activeTab && previous.isOnline === next.isOnline && previous.isLeadOff === next.isLeadOff && !staleChanged && metadataKeys.every((key) => a[key] === b[key]) && a.integrityStatus === b.integrityStatus;
 }
 
 function EcgWaveformPanel({ buffer, config = {}, isOnline = false, activeTab, isLeadOff = false }) {
@@ -69,8 +69,8 @@ function EcgWaveformPanel({ buffer, config = {}, isOnline = false, activeTab, is
   }, [config.sampleRateHz, config.adcResolutionBits, config.gain, config.freezeThresholdMs, config.verticalScale, config.polarity, config.units, config.mode]);
 
   useEffect(() => {
-    rendererRef.current?.updateSignalState({ leadOff: isLeadOff, ageMs: config.ageMs });
-  }, [isLeadOff, config.ageMs]);
+    rendererRef.current?.updateSignalState({ leadOff: isLeadOff, ageMs: config.ageMs, integrityStatus: config.integrityStatus });
+  }, [isLeadOff, config.ageMs, config.integrityStatus]);
 
   // 2. UX RULE: Tab-Gated Rendering (Pause/Resume to save CPU/GPU)
   useEffect(() => {
@@ -113,7 +113,7 @@ function EcgWaveformPanel({ buffer, config = {}, isOnline = false, activeTab, is
           </div>
         )}
         {rendererError && <div className="absolute inset-0 flex items-center justify-center bg-slate-950/90 text-sm text-amber-300">Waveform Unavailable</div>}
-        {!rendererError && config.ageMs > config.freezeThresholdMs && <div className="absolute top-2 right-2 text-xs font-mono text-rose-300 bg-black/70 px-3 py-1 rounded border border-rose-500/30">SIGNAL LOST</div>}
+        {!rendererError && config.integrityStatus !== "VALID_TIMED_SIGNAL" && config.integrityStatus !== "VALID_BURST_SIGNAL" && <div className="absolute top-2 right-2 text-xs font-mono text-rose-300 bg-black/70 px-3 py-1 rounded border border-rose-500/30">ECG SIGNAL UNAVAILABLE</div>}
       </CardContent>
     </Card>
     </WaveformErrorBoundary>
